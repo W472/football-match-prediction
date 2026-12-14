@@ -1,0 +1,4810 @@
+/* =====================================================================
+   Football Analytics Console
+   纯原生 JS，无构建步骤。所有计算来自本地 Python 后端。
+   ===================================================================== */
+(() => {
+  'use strict';
+
+  // ---------------------------------------------------------------- 工具
+  const $ = (s, r = document) => r.querySelector(s);
+  const $$ = (s, r = document) => Array.from(r.querySelectorAll(s));
+
+  const esc = (s) => String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({
+    '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
+  }[c]));
+
+  const pct = (x, d = 1) => (x == null || !isFinite(x) ? '—' : (x * 100).toFixed(d) + '%');
+  const odd = (x) => (x == null || !isFinite(x) ? '—' : Number(x).toFixed(2));
+  const num = (x, d = 2) => (x == null || !isFinite(x) ? '—' : Number(x).toFixed(d));
+  const signed = (x, d = 2) => (x == null ? '—' : (x >= 0 ? '+' : '') + Number(x).toFixed(d));
+  const fmtLine = (v) => (v === 0 ? '0' : (v > 0 ? '+' : '') + String(Number(Number(v).toFixed(2))));
+  const crest = (name) => String(name || '?').replace(/[^\u4e00-\u9fa5A-Za-z0-9]/g, '').slice(0, 2).toUpperCase() || '?';
+
+  const MANUAL_KEY = '_manual_';
+  const LS_MATCHES = 'football.manualMatches.v1';
+  const LS_MATCHES_BAK = 'football.manualMatches.bak';   // 清空前留的底，误清可恢复
+
+  // 赛前修正预设：勾选后乘到对应系数上（缺阵越多折扣越大）
+  const ADJ_PRESETS = [
+    { id: 'fw', label: '核心前锋缺阵', att: 0.86, def: 1.00 },
+    { id: 'mf', label: '主力中场缺阵', att: 0.93, def: 1.03 },
+    { id: 'df', label: '核心后卫缺阵', att: 1.00, def: 1.12 },
+    { id: 'gk', label: '主力门将缺阵', att: 1.00, def: 1.08 },
+    { id: 'rot', label: '轮换 / 体能', att: 0.95, def: 1.05 },
+    { id: 'bad', label: '近期状态差', att: 0.93, def: 1.06 },
+    { id: 'hot', label: '状态火热', att: 1.06, def: 0.97 },
+    { id: 'must', label: '关键战动力足', att: 1.04, def: 0.99 },
+    { id: 'travel', label: '长途奔波', att: 0.97, def: 1.03 },
+  ];
+
+  // ---------------------------------------------------------------- 状态
+  const state = {
+    datasets: [],
+    params: {},
+    result: null,
+    teams: [],
+    prob: Object.create(null),
+    odds: Object.create(null),
+    adj: {
+      home: { picks: {}, att: 1, def: 1 },
+      away: { picks: {}, att: 1, def: 1 },
+    },
+    matches: [],
+    editing: null,
+    rankSort: { key: 'refOverall', desc: true },
+    rankQuery: '',
+    rankLeague: '',
+    standings: null,        // 联赛积分榜：/api/standings 的结果
+    standingsLeague: '',    // 当前选中的联赛
+    stSort: 'pts',          // 积分榜排序口径：pts 积分 / ppg 场均
+    cmp: { a: '', b: '', result: null, busy: false },   // 球队对比
+    leagues: null,          // 联赛配置编辑副本 {leagues:{名:强度}, teams:{队:联赛}}
+    leagueDefaults: {},
+    leagueGuess: {},
+    lgQuery: '',
+    lgFilter: '',
+    leagueFitNote: '',       // 上次「按数据校准」的结果说明
+    leagueAuto: (() => {
+      // 分析时按数据动态校准联赛强度（默认开，记住上次选择）
+      try { return localStorage.getItem('footdad.leagueAuto') !== '0'; } catch (e) { return true; }
+    })(),
+    hintHidden: Object.create(null),
+    leagueAvg: 2.7,
+    busy: false,
+    pending: false,
+    tab: 'home',
+    dataHtml: null,
+    dataKey: null,
+    intel: null,            // 赛前情报：{key, phase: 'loading'|'done'|'error', data, error}
+    experts: null,          // 市场专家明细：/api/experts 的状态（LogLoss / 启用桶数）
+    homeFx: null,           // 未来两日对阵：/api/fixtures 的结果
+    homeFxPhase: '',        // '' | 'loading' | 'error'
+    homeFxError: '',
+    fxEdit: '',             // 正在录比分的对阵 id（'' = 没有在编辑）
+    homeSt: null,           // 首页积分榜预览：/api/standings
+    homeStLeague: '',       // 预览选中的联赛
+    logos: {},              // 队徽：中文队名 → FotMob id（/api/logos）
+    players: null,          // 球员榜：{data, status}
+    playersPhase: '',       // '' | 'loading' | 'error'
+    playersError: '',
+    playersLeague: '',      // 球员榜选中的联赛
+    playersStat: 'goals',   // 球员榜选中的榜单
+    plPoll: null,           // 球员数据抓取中的轮询定时器
+  };
+
+  // ---------------------------------------------------------------- 队徽
+  // 有 FotMob id → 官方队徽图；没有或图片加载失败 → 队名缩写圆形徽章兜底
+  function tbadge(name, cls) {
+    const id = (state.logos || {})[name];
+    const chip = esc(crest(name));
+    const c = cls ? ' ' + cls : '';
+    if (!id) {
+      return '<span class="tbadge is-fallback' + c + '" title="' + esc(name) +
+        '"><i>' + chip + '</i></span>';
+    }
+    return '<span class="tbadge' + c + '" title="' + esc(name) + '">' +
+      '<img src="https://images.fotmob.com/image_resources/logo/teamlogo/' + esc(id) +
+      '.png" alt="" loading="lazy" referrerpolicy="no-referrer" ' +
+      'onerror="this.style.display=\'none\';this.parentNode.classList.add(\'is-fallback\')">' +
+      '<i>' + chip + '</i></span>';
+  }
+
+  // ---------------------------------------------------------------- 手动录入对阵
+  // 半场比分统一存 "1-0" 字符串：空、格式不对、大于全场都当没填
+  function cleanHt(ht, hg, ag) {
+    let h = null;
+    let a = null;
+    if (Array.isArray(ht) && ht.length === 2) {
+      h = parseInt(ht[0], 10);
+      a = parseInt(ht[1], 10);
+    } else if (ht != null && String(ht).trim() !== '') {
+      const mm = String(ht).trim().match(/^(\d{1,2})\s*[-:：]\s*(\d{1,2})$/);
+      if (mm) { h = parseInt(mm[1], 10); a = parseInt(mm[2], 10); }
+    }
+    if (h == null || a == null || !(h >= 0 && h <= 30) || !(a >= 0 && a <= 30)) return '';
+    if (hg != null && (h > hg || a > ag)) return '';
+    return h + '-' + a;
+  }
+
+  function matchFromRaw(m) {
+    const hg = parseInt(m.hg, 10) || 0;
+    const ag = parseInt(m.ag, 10) || 0;
+    return {
+      date: String(m.date || ''), home: String(m.home), away: String(m.away),
+      hg: hg, ag: ag, ht: cleanHt(m.ht, hg, ag),
+    };
+  }
+
+  function loadManual() {
+    try {
+      const raw = localStorage.getItem(LS_MATCHES);
+      const arr = raw ? JSON.parse(raw) : [];
+      state.matches = Array.isArray(arr)
+        ? arr.filter((m) => m && m.home && m.away && m.hg != null && m.ag != null)
+          .map(matchFromRaw)
+        : [];
+    } catch (e) {
+      state.matches = [];
+    }
+  }
+
+  function saveManual() {
+    try {
+      const prev = localStorage.getItem(LS_MATCHES);
+      if (prev && !state.matches.length && prev !== '[]') {
+        localStorage.setItem(LS_MATCHES_BAK, prev);   // 清空前留一份
+      } else if (state.matches.length) {
+        localStorage.removeItem(LS_MATCHES_BAK);      // 列表非空时备份已没必要
+      }
+      localStorage.setItem(LS_MATCHES, JSON.stringify(state.matches));
+    } catch (e) { /* 忽略 */ }
+  }
+
+  function loadManualBackup() {
+    try {
+      const raw = localStorage.getItem(LS_MATCHES_BAK);
+      const arr = raw ? JSON.parse(raw) : [];
+      return Array.isArray(arr)
+        ? arr.filter((m) => m && m.home && m.away && m.hg != null && m.ag != null)
+          .map(matchFromRaw)
+        : [];
+    } catch (e) {
+      return [];
+    }
+  }
+
+  function restoreManualBackup() {
+    const bak = loadManualBackup();
+    if (!bak.length) { toast('没有可恢复的备份', true); return; }
+    state.matches = bak;
+    saveManual();
+    renderManual();
+    paintDatasetMeta(state.params.dataFile);
+    toast('已恢复 ' + bak.length + ' 场录入');
+    schedule(60);
+    if (state.tab === 'data') renderData(true);
+  }
+
+  const todayISO = () => {
+    const d = new Date();
+    return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') +
+      '-' + String(d.getDate()).padStart(2, '0');
+  };
+
+  function normDate(tok) {
+    const m = String(tok).replace(/[./]/g, '-').match(/^(\d{4})-(\d{1,2})-(\d{1,2})$/);
+    if (!m) return null;
+    const mm = parseInt(m[2], 10);
+    const dd = parseInt(m[3], 10);
+    if (mm < 1 || mm > 12 || dd < 1 || dd > 31) return null;
+    return m[1] + '-' + String(mm).padStart(2, '0') + '-' + String(dd).padStart(2, '0');
+  }
+
+  // 一行一场：日期可省（沿用上一行），比分可写 3-1 / 3:1 / 「2 1」两个独立数字，
+  // 半场比分可选：半1-0 / 半场1-0 / 上半场1-0 / HT1-0 / (1-0)
+  function parseMatchLine(line, fallback) {
+    const tokens = String(line).replace(/[,，;；|\t]+/g, ' ').trim().split(/\s+/).filter(Boolean);
+    if (tokens.length < 3) return null;
+
+    let date = fallback;
+    const d0 = normDate(tokens[0]);
+    if (d0) { date = d0; tokens.shift(); }
+    if (tokens.length < 3) return null;
+
+    let ht = '';
+    for (let i = 0; i < tokens.length; i++) {
+      const mm = /^(?:半场|上半场|半|ht)[:=：]?(\d{1,2})[-:：](\d{1,2})$/i.exec(tokens[i]) ||
+        /^[(（](\d{1,2})[-:：](\d{1,2})[)）]$/.exec(tokens[i]);
+      if (!mm) continue;
+      ht = parseInt(mm[1], 10) + '-' + parseInt(mm[2], 10);
+      tokens.splice(i, 1);
+      break;
+    }
+
+    let hg = null;
+    let ag = null;
+    let home = '';
+    let away = '';
+
+    const si = tokens.findIndex((t) => /^\d{1,2}[-:：]\d{1,2}$/.test(t));
+    if (si >= 0) {
+      const mm = tokens[si].split(/[-:：]/);
+      hg = parseInt(mm[0], 10);
+      ag = parseInt(mm[1], 10);
+      const rest = tokens.slice(0, si).concat(tokens.slice(si + 1));
+      if (rest.length < 2) return null;
+      home = rest[0];
+      away = rest.length === 2 ? rest[1] : rest[rest.length - 1];
+    } else {
+      // 两个连续纯数字当比分，前后分别是主客队
+      const isNum = (t) => /^\d{1,2}$/.test(t);
+      let p = -1;
+      for (let i = 1; i + 2 <= tokens.length - 1; i++) {
+        if (isNum(tokens[i]) && isNum(tokens[i + 1])) { p = i; break; }
+      }
+      if (p < 0) return null;
+      hg = parseInt(tokens[p], 10);
+      ag = parseInt(tokens[p + 1], 10);
+      home = tokens.slice(0, p).join(' ');
+      away = tokens.slice(p + 2).join(' ');
+    }
+
+    if (hg == null || ag == null || hg > 30 || ag > 30) return null;
+    if (!home || !away || home === away) return null;
+    return { date: date, home: home, away: away, hg: hg, ag: ag, ht: cleanHt(ht, hg, ag) };
+  }
+
+  function parseManualText(text) {
+    const rows = [];
+    const bad = [];
+    let last = todayISO();
+    String(text).split(/\r?\n/).forEach((line) => {
+      const s = line.trim();
+      if (!s || s.charAt(0) === '#') return;
+      const r = parseMatchLine(s, last);
+      if (!r) { bad.push(s); return; }
+      last = r.date;
+      rows.push(r);
+    });
+    return { rows: rows, bad: bad };
+  }
+
+  function manualTeamCount() {
+    const set = Object.create(null);
+    state.matches.forEach((m) => { set[m.home] = 1; set[m.away] = 1; });
+    return Object.keys(set).length;
+  }
+
+  function renderTeamOptions() {
+    const set = new Set(state.teams || []);
+    state.matches.forEach((m) => { set.add(m.home); set.add(m.away); });
+    const dl = $('#teamOptions');
+    if (dl) {
+      dl.innerHTML = Array.from(set).sort().map((t) =>
+        '<option value="' + esc(t) + '"></option>').join('');
+    }
+  }
+
+  function manualRow(m, i) {
+    if (state.editing === i) {
+      const htp = String(m.ht || '').split('-');
+      const hth = htp.length === 2 ? htp[0] : '';
+      const hta = htp.length === 2 ? htp[1] : '';
+      return '<div class="manual-item editing">' +
+        '<div class="mi-line">' +
+          '<input class="mi-date" value="' + esc(m.date) + '" placeholder="YYYY-MM-DD" maxlength="10">' +
+          '<input class="mi-hg" type="number" min="0" max="30" value="' + m.hg + '">' +
+          '<span class="mi-sep">:</span>' +
+          '<input class="mi-ag" type="number" min="0" max="30" value="' + m.ag + '">' +
+        '</div>' +
+        '<div class="mi-line">' +
+          '<input class="mi-home" list="teamOptions" value="' + esc(m.home) + '" maxlength="24" placeholder="主队">' +
+          '<span class="mi-vs">vs</span>' +
+          '<input class="mi-away" list="teamOptions" value="' + esc(m.away) + '" maxlength="24" placeholder="客队">' +
+        '</div>' +
+        '<div class="mi-line">' +
+          '<span class="mi-ht-label">半场</span>' +
+          '<input class="mi-hth" type="number" min="0" max="30" value="' + hth + '" placeholder="—">' +
+          '<span class="mi-sep">:</span>' +
+          '<input class="mi-hta" type="number" min="0" max="30" value="' + hta + '" placeholder="—">' +
+          '<span class="mi-ht-tip">可选 · 填了用于校准半场模型</span>' +
+        '</div>' +
+        '<div class="mi-actions">' +
+          '<button class="mi-save" data-i="' + i + '">保存</button>' +
+          '<button class="mi-cancel" data-i="' + i + '">取消</button>' +
+        '</div>' +
+      '</div>';
+    }
+    return '<div class="manual-item">' +
+      '<span class="d" title="' + esc(m.date) + '">' + esc(String(m.date).slice(5)) + '</span>' +
+      '<span class="m"><b>' + esc(m.home) + '</b> <span class="s">' + m.hg + '-' + m.ag + '</span> ' +
+        esc(m.away) + (m.ht ? ' <span class="ht" title="半场比分">半 ' + esc(m.ht) + '</span>' : '') +
+      '</span>' +
+      '<button class="edit" data-i="' + i + '" title="编辑这场">✎</button>' +
+      '<button class="del" data-i="' + i + '" title="删除这场">×</button>' +
+    '</div>';
+  }
+
+  function renderManual() {
+    const el = $('#manualList');
+    if (!el) return;
+    const n = state.matches.length;
+    if (state.editing != null && (state.editing < 0 || state.editing >= n)) state.editing = null;
+    const hint = $('#manualHint');
+    if (hint) hint.textContent = n ? n + ' 场 / ' + manualTeamCount() + ' 队' : '还没录入';
+    const note = $('#manualNote');
+    if (note) {
+      note.textContent = n >= 10
+        ? '已录入 ' + n + ' 场，可直接建模 · 点 ✎ 修改 · 只存浏览器本地'
+        : '还差 ' + (10 - n) + ' 场才能建模 · 点 ✎ 修改 · 只存浏览器本地';
+    }
+    renderTeamOptions();
+    if (!n) {
+      const bak = loadManualBackup();
+      el.innerHTML = '<span class="hint">例如：2026-03-01 曼城 3-1 阿森纳</span>' +
+        (bak.length ? '<button class="btn ghost mini manual-restore" type="button">' +
+          '恢复上次清空的 ' + bak.length + ' 场</button>' : '');
+      return;
+    }
+    el.innerHTML = state.matches.map(manualRow).join('');
+    if (state.editing != null) {
+      const box = el.querySelector('.manual-item.editing');
+      const input = box && box.querySelector('.mi-home');
+      if (input) input.focus();
+    }
+  }
+
+  function saveManualEdit(i, box) {
+    const m = state.matches[i];
+    if (!m || !box) return;
+    const date = normDate(box.querySelector('.mi-date').value) || m.date;
+    const home = box.querySelector('.mi-home').value.trim();
+    const away = box.querySelector('.mi-away').value.trim();
+    const hg = parseInt(box.querySelector('.mi-hg').value, 10);
+    const ag = parseInt(box.querySelector('.mi-ag').value, 10);
+    const hth = box.querySelector('.mi-hth').value.trim();
+    const hta = box.querySelector('.mi-hta').value.trim();
+    if (!home || !away) { toast('主队和客队都要填', true); return; }
+    if (home === away) { toast('主队和客队不能是同一支球队', true); return; }
+    if (!(hg >= 0 && hg <= 30) || !(ag >= 0 && ag <= 30)) {
+      toast('比分要在 0~30 之间', true);
+      return;
+    }
+    let ht = '';
+    if (hth !== '' || hta !== '') {
+      const a = parseInt(hth, 10);
+      const b = parseInt(hta, 10);
+      if (!(a >= 0 && a <= 30) || !(b >= 0 && b <= 30)) {
+        toast('半场比分两个数字都要填，0~30 之间', true);
+        return;
+      }
+      if (a > hg || b > ag) { toast('半场比分不能大于全场比分', true); return; }
+      ht = a + '-' + b;
+    }
+    state.matches[i] = { date: date, home: home, away: away, hg: hg, ag: ag, ht: ht };
+    state.editing = null;
+    saveManual();
+    renderManual();
+    paintDatasetMeta(state.params.dataFile);
+    toast('已更新：' + home + ' ' + hg + '-' + ag + ' ' + away);
+    schedule(60);
+    if (state.tab === 'data') renderData(true);
+  }
+
+  async function saveManualFile() {
+    if (!state.matches.length) { toast('还没录入的比赛', true); return; }
+    try {
+      const r = await api('/api/manual/save', { matches: state.matches });
+      const boot2 = await api('/api/bootstrap');
+      state.datasets = boot2.datasets || [];
+      fillDatasetSelect();
+      toast('已存成 ' + r.dataset.file + '（' + r.dataset.imported + ' 场），下拉框里可直接复用');
+    } catch (e) {
+      toast('存盘失败：' + e.message, true);
+    }
+  }
+
+  // 把当前数据源（左上选中的 CSV）的全部比赛载入录入列表
+  async function importDatasetMatches() {
+    const file = state.params.dataFile;
+    if (!file || file === MANUAL_KEY) {
+      toast('先在左上「数据源」里选一个 CSV，再点这里载入', true);
+      return;
+    }
+    const cur = state.datasets.find((d) => d.file === file);
+    const name = cur ? cur.name : file;
+    const total = cur ? cur.matches : '全部';
+    const tip = state.matches.length
+      ? '把「' + name + '」（' + total + ' 场）载入录入列表？\n当前列表的 ' + state.matches.length + ' 场会被替换。'
+      : '把「' + name + '」（' + total + ' 场）载入录入列表？';
+    if (!confirm(tip)) return;
+    try {
+      const r = await api('/api/preview?file=' + encodeURIComponent(file) + '&limit=0');
+      const rows = (r.rows || [])
+        .map(matchFromRaw)
+        .filter((m) => m.home && m.away)
+        .sort((a, b) => String(a.date).localeCompare(String(b.date)));
+      if (!rows.length) { toast('这个数据源里没有读到比赛', true); return; }
+      state.matches = rows;
+      state.editing = null;
+      saveManual();
+      renderManual();
+      state.params.dataFile = MANUAL_KEY;
+      $('#datasetSelect').value = MANUAL_KEY;
+      paintDatasetMeta(MANUAL_KEY);
+      toast('已载入 ' + rows.length + ' 场到录入列表，已切到手动录入模式');
+      schedule(60);
+      if (state.tab === 'data') renderData(true);
+    } catch (e) {
+      toast('载入失败：' + e.message, true);
+    }
+  }
+
+  function addManualMatches() {
+    const box = $('#manualInput');
+    const res = parseManualText(box.value);
+    if (!res.rows.length) {
+      toast(res.bad.length ? ('没能识别：' + res.bad[0]) : '先输入比赛，每行一场', true);
+      return;
+    }
+    const seen = Object.create(null);
+    state.matches.forEach((m) => { seen[m.date + '|' + m.home + '|' + m.away] = 1; });
+    const add = [];
+    let dup = 0;
+    res.rows.forEach((r) => {
+      const k = r.date + '|' + r.home + '|' + r.away;
+      if (seen[k]) { dup += 1; return; }
+      seen[k] = 1;
+      add.push(r);
+    });
+    if (!add.length) {
+      toast('这几场已经录过了', true);
+      return;
+    }
+
+    state.matches = state.matches.concat(add);
+    saveManual();
+    renderManual();
+    box.value = '';
+
+    if (state.params.dataFile !== MANUAL_KEY) {
+      state.params.dataFile = MANUAL_KEY;
+      $('#datasetSelect').value = MANUAL_KEY;
+    }
+    paintDatasetMeta(MANUAL_KEY);
+
+    const bits = ['已加入 ' + add.length + ' 场'];
+    if (dup) bits.push(dup + ' 场重复已跳过');
+    if (res.bad.length) bits.push(res.bad.length + ' 行没识别');
+    toast(bits.join('，'));
+    schedule(60);
+    if (state.tab === 'data') renderData(true);
+  }
+
+  // ---------------------------------------------------------------- 请求
+  async function api(url, body) {
+    const opt = { method: body === undefined ? 'GET' : 'POST' };
+    if (body !== undefined) {
+      opt.headers = { 'Content-Type': 'application/json' };
+      opt.body = JSON.stringify(body);
+    }
+    const res = await fetch(url, opt);
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || ('请求失败 (' + res.status + ')'));
+    return data;
+  }
+
+  // ---------------------------------------------------------------- 界面状态
+  function setStatus(text, kind) {
+    const el = $('#status');
+    el.className = 'status' + (kind ? ' is-' + kind : '');
+    el.innerHTML = '<i class="dot"></i><span>' + esc(text) + '</span>';
+  }
+
+  let toastTimer = null;
+  function toast(msg, isErr) {
+    const el = $('#toast');
+    el.textContent = msg;
+    el.className = 'toast show' + (isErr ? ' err' : '');
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => { el.className = 'toast'; }, 2800);
+  }
+
+  function setBusy(on) {
+    const btn = $('#runBtn');
+    btn.disabled = on;
+    btn.classList.toggle('is-loading', on);
+    $('.run-text').textContent = on ? '计算中…' : '运行分析';
+  }
+
+  // ---------------------------------------------------------------- 启动
+  async function boot() {
+    setStatus('连接后端…', 'busy');
+    try {
+      const b = await api('/api/bootstrap');
+      state.datasets = b.datasets || [];
+      try {
+        state.logos = (await api('/api/logos')).logos || {};
+      } catch (err) { /* 队徽加载失败不影响主流程 */ }
+      const d = b.defaults || {};
+      state.params = {
+        dataFile: d.dataFile || '',
+        home: d.home || '',
+        away: d.away || '',
+        neutral: !!d.neutral,
+        halfLife: d.halfLife != null ? d.halfLife : 120,
+        ridge: d.ridge != null ? d.ridge : 0.16,
+      };
+      // 滑块偏好的本地保存：刷新后沿用上次手动设置（自动调参也会写入）
+      try {
+        const hl = parseInt(localStorage.getItem('footdad.halfLife'), 10);
+        if (hl >= 30 && hl <= 3000) state.params.halfLife = hl;
+        const rg = parseFloat(localStorage.getItem('footdad.ridge'));
+        if (rg >= 0 && rg <= 1) state.params.ridge = rg;
+      } catch (err) { /* 忽略 */ }
+      fillDatasetSelect();
+      paintDatasetMeta(state.params.dataFile);
+      applyControls();
+      if (!state.datasets.length) {
+        $('#view-analysis').innerHTML = '<div class="error-box">数据库还是空的。' +
+          '先在左侧「添加球队」里录入比赛，或导入比分 CSV。</div>';
+        setStatus('数据库为空', 'err');
+        switchTab('home');
+        return;
+      }
+      await runAnalysis();
+      switchTab('home');
+    } catch (e) {
+      $('#view-analysis').innerHTML = '<div class="error-box">无法连接后端服务：' + esc(e.message) +
+        '\n\n请确认已运行：python web_server.py</div>';
+      setStatus('后端未连接', 'err');
+    }
+  }
+
+  function fillDatasetSelect() {
+    const sel = $('#datasetSelect');
+    sel.innerHTML = state.datasets.map((d) =>
+      '<option value="' + esc(d.file) + '">' + esc(d.name) + '（' + d.matches + ' 场）</option>'
+    ).join('');
+    if (!state.datasets.some((d) => d.file === state.params.dataFile)) {
+      state.params.dataFile = state.datasets.length ? state.datasets[0].file : '';
+    }
+    sel.value = state.params.dataFile;
+    // 先用数据集自带名单垫底，第一次分析回来前搜索也能用
+    const cur = state.datasets.find((d) => d.file === state.params.dataFile);
+    if (cur && Array.isArray(cur.teamList)) {
+      state.teams = cur.teamList.slice();
+      renderTeamOptions();
+    }
+    paintDatasetMeta(state.params.dataFile);
+  }
+
+  function paintDatasetMeta(file) {
+    if (file === MANUAL_KEY) {
+      const n = state.matches.length;
+      if (!n) {
+        $('#dataHint').textContent = '手动录入';
+        $('#datasetMeta').innerHTML = '在下方「录入对阵」里自己填比赛，不写文件、不上传。至少 10 场。';
+        return;
+      }
+      const days = state.matches.map((m) => m.date).sort();
+      $('#dataHint').textContent = n + ' 场 / ' + manualTeamCount() + ' 队';
+      const htN = state.matches.filter((m) => m.ht).length;
+      $('#datasetMeta').innerHTML = '<b>' + n + '</b> 场录入 · <b>' + manualTeamCount() +
+        '</b> 支球队<br>' + (days[0] || '—') + ' → ' + (days[days.length - 1] || '—') +
+        '<br>' + (htN ? '带半场比分 <b>' + htN + '</b> 场（用于校准半场模型）'
+          : '半场比分可选，填了能校准半场模型');
+      return;
+    }
+    const cur = state.datasets.find((d) => d.file === file);
+    if (!cur) {
+      $('#dataHint').textContent = '—';
+      $('#datasetMeta').textContent = '—';
+      return;
+    }
+    $('#dataHint').textContent = cur.matches + ' 场 / ' + cur.teams + ' 队';
+    $('#datasetMeta').innerHTML = '<b>' + cur.matches + '</b> 场比赛 · <b>' + cur.teams +
+      '</b> 支球队<br>' + cur.from + ' → ' + cur.to;
+  }
+
+  // 数据文件被改写（改比赛/合并队名）后刷新数据集下拉
+  async function refreshDatasets() {
+    try {
+      const b = await api('/api/bootstrap');
+      state.datasets = b.datasets || [];
+      fillDatasetSelect();
+    } catch (e) { /* 忽略 */ }
+  }
+
+  // ---------------------------------------------------------------- 赛前修正
+  function adjSide(side) { return side === 'home' ? state.adj.home : state.adj.away; }
+
+  // 预设乘积 × 滑块 = 最终系数；att 只缩放本队进球，def 只缩放本队失球
+  function adjFactors(side) {
+    const a = adjSide(side);
+    let att = 1;
+    let def = 1;
+    ADJ_PRESETS.forEach((p) => {
+      if (!a.picks[p.id]) return;
+      att *= p.att;
+      def *= p.def;
+    });
+    return { att: att * a.att, def: def * a.def };
+  }
+
+  function renderAdj() {
+    ['home', 'away'].forEach((side) => {
+      const a = adjSide(side);
+      const cap = side === 'home' ? 'Home' : 'Away';
+      const team = state.params[side];
+      const name = $('#adj' + cap + 'Name');
+      if (name) name.textContent = (side === 'home' ? '主队' : '客队') + (team ? ' · ' + team : '');
+      const presets = $('#adj' + cap + 'Presets');
+      if (presets) {
+        presets.innerHTML = ADJ_PRESETS.map((p) =>
+          '<button class="adj-preset' + (a.picks[p.id] ? ' is-on' : '') + '" type="button" ' +
+          'data-side="' + side + '" data-id="' + p.id + '" ' +
+          'title="进球 ×' + p.att.toFixed(2) + ' · 失球 ×' + p.def.toFixed(2) + '">' +
+          p.label + '</button>').join('');
+      }
+      const sAtt = $('#' + side + 'Att');
+      const sDef = $('#' + side + 'Def');
+      if (sAtt) sAtt.value = a.att;
+      if (sDef) sDef.value = a.def;
+      const oAtt = $('#' + side + 'AttOut');
+      const oDef = $('#' + side + 'DefOut');
+      if (oAtt) oAtt.textContent = '×' + Number(a.att).toFixed(2);
+      if (oDef) oDef.textContent = '×' + Number(a.def).toFixed(2);
+      const fin = $('#adj' + cap + 'Final');
+      if (fin) {
+        const f = adjFactors(side);
+        const on = Math.abs(f.att - 1) > 1e-9 || Math.abs(f.def - 1) > 1e-9;
+        fin.className = 'adj-final' + (on ? ' on' : '');
+        fin.textContent = on
+          ? '进球 λ ×' + f.att.toFixed(2) + '　失球 λ ×' + f.def.toFixed(2)
+          : '无修正';
+      }
+    });
+  }
+
+  function resetAdj(side) {
+    const a = adjSide(side);
+    a.picks = {};
+    a.att = 1;
+    a.def = 1;
+    renderAdj();
+  }
+
+  // ---------------------------------------------------------------- 球队搜索
+  // 精确 100 > 开头 80 > 包含 60 > 子序列 40 > 不匹配 -1
+  function matchScore(name, q) {
+    if (!q) return 1;
+    const n = name.toLowerCase();
+    const s = q.toLowerCase();
+    if (n === s) return 100;
+    if (n.indexOf(s) === 0) return 80;
+    const i = n.indexOf(s);
+    if (i > 0) return Math.max(41, 60 - i);
+    let k = 0;
+    for (let j = 0; j < n.length && k < s.length; j++) {
+      if (n.charAt(j) === s.charAt(k)) k += 1;
+    }
+    return k === s.length ? 40 : -1;
+  }
+
+  function markMatch(name, q) {
+    if (!q) return esc(name);
+    const i = name.toLowerCase().indexOf(q.toLowerCase());
+    if (i < 0) return esc(name);
+    return esc(name.slice(0, i)) + '<b>' + esc(name.slice(i, i + q.length)) + '</b>' +
+      esc(name.slice(i + q.length));
+  }
+
+  function openMenu(side, query) {
+    const menu = $('#' + side + 'Menu');
+    if (!menu) return;
+    const q = String(query || '').trim();
+    const cur = state.params[side];
+    const rows = (state.teams || [])
+      .map((t) => ({ t: t, s: matchScore(t, q) }))
+      .filter((x) => x.s > 0)
+      .sort((a, b) => (b.s - a.s) || a.t.localeCompare(b.t, 'zh'))
+      .slice(0, 80)
+      .map((x) => '<div class="team-option' + (x.t === cur ? ' is-on' : '') +
+        '" data-side="' + side + '" data-team="' + esc(x.t) + '">' + markMatch(x.t, q) + '</div>');
+    menu.innerHTML = rows.length
+      ? rows.join('')
+      : '<div class="team-empty">没找到「' + esc(q) + '」</div>';
+    menu.classList.add('open');
+    menu.scrollTop = 0;
+    highlightMenu(side, 0);
+  }
+
+  function closeMenus() {
+    $$('.team-menu').forEach((m) => m.classList.remove('open'));
+  }
+
+  function menuOptions(side) {
+    const menu = $('#' + side + 'Menu');
+    return menu ? $$('.team-option', menu) : [];
+  }
+
+  function highlightMenu(side, idx) {
+    const opts = menuOptions(side);
+    if (!opts.length) return;
+    const i = Math.max(0, Math.min(idx, opts.length - 1));
+    opts.forEach((o, k) => o.classList.toggle('is-cursor', k === i));
+    opts[i].scrollIntoView({ block: 'nearest' });
+  }
+
+  function cursorIndex(side) {
+    return menuOptions(side).findIndex((o) => o.classList.contains('is-cursor'));
+  }
+
+  function chooseTeam(side, team) {
+    state.params[side] = team;
+    const input = $('#' + side + 'Input');
+    if (input) input.value = team;
+    // 两队撞车：把另一侧换成候选里的第一支不同球队
+    const other = side === 'home' ? 'away' : 'home';
+    if (state.params[other] === team) {
+      const alt = (state.teams || []).find((t) => t !== team) || '';
+      state.params[other] = alt;
+      const oi = $('#' + other + 'Input');
+      if (oi) oi.value = alt;
+    }
+    closeMenus();
+    renderAdj();
+    schedule(60);
+  }
+
+  function applyControls() {
+    $('#halfLife').value = state.params.halfLife;
+    $('#ridge').value = state.params.ridge;
+    $('#neutralChk').checked = state.params.neutral;
+    $('#halfLifeOut').textContent = state.params.halfLife + ' 天';
+    $('#ridgeOut').textContent = Number(state.params.ridge).toFixed(2);
+    renderAdj();
+  }
+
+  function syncTeams(teams, home, away) {
+    state.teams = Array.isArray(teams) ? teams.slice() : [];
+    const put = (sel, v) => {
+      const el = $(sel);
+      if (!el || document.activeElement === el) return;
+      if (el.value !== (v || '')) el.value = v || '';
+    };
+    put('#homeInput', home);
+    put('#awayInput', away);
+    renderTeamOptions();
+    renderAdj();
+  }
+
+  // ---------------------------------------------------------------- 自动调参
+  async function autoTune() {
+    const btn = $('#tuneBtn');
+    if (btn.disabled) return;
+    const label = btn.innerHTML;
+    btn.disabled = true;
+    btn.textContent = '调参中…（约半分钟）';
+    try {
+      const body = { dataFile: state.params.dataFile };
+      if (state.params.dataFile === MANUAL_KEY) body.matches = state.matches;
+      const r = await api('/api/tune', body);
+      state.params.halfLife = r.halfLife;
+      state.params.ridge = r.ridge;
+      try {
+        localStorage.setItem('footdad.halfLife', String(r.halfLife));
+        localStorage.setItem('footdad.ridge', String(r.ridge));
+      } catch (err) { /* 忽略 */ }
+      applyControls();
+      const base = r.baseLogloss != null ? '，默认参数 ' + r.baseLogloss.toFixed(4) : '';
+      toast('自动调参：半衰期 ' + r.halfLife + ' 天 / 岭正则 ' +
+        Number(r.ridge).toFixed(2) + '（验证 ' + r.matches + ' 场，对数损失 ' +
+        r.logloss.toFixed(4) + base + '）');
+      runAnalysis();
+    } catch (e) {
+      toast('调参失败：' + e.message, true);
+    } finally {
+      btn.disabled = false;
+      btn.innerHTML = label;
+    }
+  }
+
+  // ---------------------------------------------------------------- 分析
+  let debounceTimer = null;
+  function schedule(ms) {
+    clearTimeout(debounceTimer);
+    debounceTimer = setTimeout(runAnalysis, ms == null ? 300 : ms);
+  }
+
+  function payload() {
+    const p = state.params;
+    const hf = adjFactors('home');
+    const af = adjFactors('away');
+    const body = {
+      dataFile: p.dataFile,
+      home: p.home,
+      away: p.away,
+      neutral: p.neutral,
+      homeAttAdj: hf.att,
+      homeDefAdj: hf.def,
+      awayAttAdj: af.att,
+      awayDefAdj: af.def,
+      halfLife: p.halfLife,
+      ridge: p.ridge,
+      maxGoals: 10,
+      leagueAuto: state.leagueAuto,
+    };
+    if (p.dataFile === MANUAL_KEY) body.matches = state.matches;
+    return body;
+  }
+
+  async function runAnalysis() {
+    if (state.busy) { state.pending = true; return; }
+    state.busy = true;
+    setBusy(true);
+    setStatus('计算中…', 'busy');
+    try {
+      // 分析结果与市场专家状态一起拿：专家卡要展示每个玩法的验证 LogLoss
+      const [d, expStatus] = await Promise.all([
+        api('/api/analyze', payload()),
+        api('/api/experts').catch(() => null),
+      ]);
+      state.experts = expStatus;
+      state.result = d;
+      state.params.home = d.fixture.home;
+      state.params.away = d.fixture.away;
+      state.leagueAvg = d.meta.leagueAvg;
+      state.dataHtml = null;
+      // 对阵变了：旧的赛前情报不再适用
+      if (state.intel && state.intel.key !== intelKey()) state.intel = null;
+      syncTeams(d.teams, d.fixture.home, d.fixture.away);
+      renderTopMeta(d.meta);
+      renderNameNotice(d.meta);
+      renderAnalysis(d);
+      renderRank(d.rank, d.meta);
+      $('#modelHint').textContent = 'ρ ' + num(d.meta.rho, 3);
+      setStatus('已更新 · ' + d.meta.elapsedMs + ' ms' + (d.meta.cached ? ' · 缓存' : ' · 重新拟合'), 'ok');
+    } catch (e) {
+      const shortManual = state.params.dataFile === MANUAL_KEY && state.matches.length < 10;
+      setStatus(shortManual ? '等数据' : '计算失败', shortManual ? 'busy' : 'err');
+      if (!shortManual) toast(e.message, true);
+      if (shortManual) {
+        $('#view-analysis').innerHTML =
+          '<div class="empty"><span class="big">✎</span>' +
+          '<div>还没有足够的比分数据</div>' +
+          '<div style="font-size:12px;max-width:460px;line-height:1.9">' +
+          '在左侧「添加球队」里录入比赛：填队名，每行一场填对手和比分，<br>' +
+          '也可以导入比分 CSV。至少 30 场后模型才比较可靠。</div></div>';
+      } else {
+        $('#view-analysis').innerHTML = '<div class="error-box">' + esc(e.message) + '</div>';
+      }
+    } finally {
+      state.busy = false;
+      setBusy(false);
+      if (state.pending) { state.pending = false; runAnalysis(); }
+    }
+  }
+
+  function switchTab(tab) {
+    if (!tab) return;
+    state.tab = tab;
+    $$('#tabs .tab').forEach((b) => b.classList.toggle('is-active', b.dataset.tab === tab));
+    $$('.view').forEach((v) => v.classList.toggle('is-active', v.id === 'view-' + tab));
+    if (tab === 'data') renderData(false);
+    if (tab === 'home') { renderHome(); loadHome(); }
+    if (tab === 'players') { renderPlayers(); loadPlayers(); }
+    if (tab === 'backtest' && !$('#btRun')) renderBacktestShell();
+    if (tab === 'compare') renderCompare();
+    if (tab === 'standings') renderStandings();
+    if (tab === 'leagues') renderLeagues();
+  }
+
+  function renderTopMeta(m) {
+    const manual = m.mode === 'manual';
+    $('#topMeta').innerHTML = [
+      manual ? '<span class="pill green">● 手动录入数据</span>'
+        : '<span class="pill green">● 模型就绪</span>',
+      '<span class="pill">样本 <b>' + m.nMatches + '</b> 场 · <b>' + m.nTeams + '</b> 队</span>',
+      '<span class="pill">参考日 <b>' + m.refDate + '</b></span>',
+      '<span class="pill">ρ <b>' + num(m.rho, 3) + '</b></span>',
+      '<span class="pill">主场 ×<b>' + num(m.homeAdvMult, 3) + '</b></span>',
+      m.homeAwaySplit
+        ? '<span class="pill" title="每队平均 ' + num(m.gamesPerTeam, 1) + ' 场，已按主客场分别估计强度">主客拆分 <b>开</b></span>'
+        : '',
+    ].join('');
+  }
+
+  // ---------------------------------------------------------------- 渲染工具
+  const card = (title, note, body, span) =>
+    '<section class="card ' + (span || 'span-12') + '">' +
+      '<div class="card-head"><div class="card-title"><i></i>' + title + '</div>' +
+      (note ? '<span class="card-note">' + note + '</span>' : '') + '</div>' +
+      body +
+    '</section>';
+
+  // ---------------------------------------------------------------- 主视图
+  function renderAnalysis(d) {
+    const view = $('#view-analysis');
+    const expM = (d.experts && d.experts.markets) || {};
+    const expTag = (k) => (expM[k] === 'expert' ? ' · <span class="exp-pill">专家校准</span>'
+      : expM[k] === 'ai' ? ' · <span class="exp-pill ai">AI 融合</span>' : '');
+    view.innerHTML = '<div class="grid">' +
+      heroCard(d) +
+      kpiRow(d) +
+      card('竞彩胜平负', '输入市场赔率即算 EV' + expTag('1x2'), oneXTwo(d), 'span-5') +
+      card('比分概率矩阵', '行=主队进球 · 列=客队进球', heatmap(d), 'span-7') +
+      card('竞彩让球胜平负', '让球数加到主队比分上' + expTag('hcap'), hcapIntTable(d), 'span-5') +
+      card('竞彩总进球数', '0~7+ 共 8 个选项' + expTag('goals'), goalsTable(d), 'span-7') +
+      card('竞彩半全场胜平负', '半场结果 × 全场结果' + expTag('htft'), halfFullBlock(d), 'span-7') +
+      card('竞彩比分', 'Top 8 + 胜/平/负其他', scoreList(d), 'span-5') +
+      card('综合判定', '只按竞彩玩法给出参考', verdictBlock(d), 'span-7') +
+      card('竞彩半场胜平负', '上半场 45 分钟 · ' +
+        (d.half && d.half.basis ? '进球占比按 ' + d.half.basis + ' 场半场比分估计'
+          : '进球期望取全场的 45%'), halfBlock(d), 'span-12') +
+      card('数据总结', '模型读出的关键信息', summaryBlock(d), 'span-7') +
+      card('购入建议', '按模型概率和市场赔率', adviceBlock(d), 'span-5') +
+      card('推理因素拆解', 'λ = 联赛基准 × 进攻 × 对手防守 × 主场 × 联赛强度 × 赛前修正',
+        factorsBlock(d), 'span-12') +
+      card('市场专家', '每个玩法一个独立模型 · 逐市场验证决定启用或回退矩阵', expertsBlock(d), 'span-12') +
+      card('近期状态', '最近 5 场 · 可一键折算进赛前修正', recentFormBlock(d), 'span-12') +
+      card('赛前情报', 'FotMob · 预计首发 / 伤停 / 对位评分', intelBlock(d), 'span-12') +
+      card('历史交锋', '按当前对阵的主客视角统计', h2hBlock(d), 'span-12') +
+    '</div>';
+    restoreOdds();
+  }
+
+  // ---------------------------------------------------------------- 市场专家
+  const EXP_LABELS = { '1x2': '胜平负', goals: '总进球', btts: '双方均进球', hcap: '让球', htft: '半全场' };
+
+  function expertsBlock(d) {
+    const ex = d.experts || {};
+    const st = state.experts || null;        // /api/experts 回的明细（含 AI 层）
+    const aiSt = (st && st.ai) || null;
+    const mods = ex.markets || {};
+    const rows = Object.keys(EXP_LABELS).map((k) => {
+      const mode = mods[k] || 'matrix';
+      const det = (st && st.markets && st.markets[k]) || {};
+      const detAI = (aiSt && aiSt.markets && aiSt.markets[k]) || {};
+      let infoText = '';
+      let gainCls = '';
+      if (k === 'hcap' && det.buckets) {
+        infoText = (det.bucketsUsed || 0) + ' / ' + (det.buckets || 0) + ' 条让球线启用';
+      } else if (mode === 'ai' && detAI.prodLL != null && detAI.aiLL != null) {
+        const gain = (1 - detAI.aiLL / detAI.prodLL) * 100;
+        gainCls = gain >= 0 ? ' up' : ' down';
+        infoText = '验证 LogLoss ' + num(detAI.prodLL, 4) + ' → ' + num(detAI.aiLL, 4) +
+          '（' + (gain >= 0 ? '+' : '') + gain.toFixed(2) + '% · 网络占 ' +
+          Math.round((detAI.w || 0) * 100) + '%）';
+      } else if (det.baseLL != null && det.expertLL != null) {
+        const gain = (1 - det.expertLL / det.baseLL) * 100;
+        gainCls = gain >= 0 ? ' up' : ' down';
+        infoText = '验证 LogLoss ' + num(det.baseLL, 4) + ' → ' + num(det.expertLL, 4) +
+          '（' + (gain >= 0 ? '+' : '') + gain.toFixed(2) + '%）';
+      } else if (detAI.reason) {
+        infoText = detAI.reason;
+      } else if (det.reason) {
+        infoText = det.reason;
+      }
+      const modeTxt = mode === 'expert' ? '专家模型' : (mode === 'ai' ? 'AI 融合' : '矩阵');
+      return '<div class="exp-row">' +
+        '<span class="exp-name">' + EXP_LABELS[k] + '</span>' +
+        '<span class="exp-mode ' + mode + '">' + modeTxt + '</span>' +
+        '<span class="exp-ll' + gainCls + '">' + esc(infoText) + '</span></div>';
+    }).join('');
+    let aiPill = '';
+    if (aiSt && aiSt.trained) {
+      const aiOn = Object.keys(aiSt.markets || {}).filter((k) => aiSt.markets[k].enabled);
+      aiPill = '<span class="pill ' + (aiOn.length ? 'green' : '') + '">AI 融合层：' +
+        (aiOn.length ? '启用 ' + aiOn.map((k) => EXP_LABELS[k] || k).join('、')
+          : '已评估 · 无市场达到启用门槛') + '</span>';
+    }
+    const head = ex.trained
+      ? '<div class="exp-meta"><span class="pill green">● 已训练</span>' +
+        '<span class="pill">' + esc(ex.trainedAt || '') + '</span>' +
+        '<span class="pill">时间前向样本 ' + ((st && st.n) || '—') + ' 场</span>' + aiPill + '</div>'
+      : '<div class="exp-meta"><span class="pill">● 未训练 · 所有玩法暂时由比分矩阵派生</span></div>';
+    return '<div class="exp-wrap">' + head +
+      '<div class="exp-table">' + rows + '</div>' +
+      '<div class="exp-act"><button class="rf-btn" type="button" data-act="exp-train">' +
+        (ex.trained ? '重新训练市场专家 + AI 层' : '训练市场专家 + AI 层') + '</button>' +
+        '<span class="exp-hint">时间前向样本 → 线性校准（专家）+ 小神经网络（AI 融合）；' +
+        '首次约 1~1.5 分钟，样本缓存后约 40 秒</span></div>' +
+      '<div class="exp-note">两层各自按验证集门槛自动启用或回退矩阵（专家需优于矩阵 0.2%，AI 层再优于 0.3%）；' +
+        '未达门槛的玩法保持原状，无需手动干预。</div>' +
+      '</div>';
+  }
+
+  async function trainExperts() {
+    const btn = $('[data-act="exp-train"]');
+    if (btn) { btn.disabled = true; btn.textContent = '训练中…（首次约 1~1.5 分钟）'; }
+    setStatus('训练市场专家 + AI 层…', 'busy');
+    try {
+      const r = await api('/api/experts/train', payload());
+      state.experts = r.status || null;
+      const on = Object.keys(r.markets || {}).filter((k) => r.markets[k].enabled)
+        .map((k) => EXP_LABELS[k] || k);
+      const aiOn = Object.entries((r.ai && r.ai.markets) || {})
+        .filter((x) => x[1].enabled).map((x) => EXP_LABELS[x[0]] || x[0]);
+      toast('训练完成：' + (on.length ? '启用 ' + on.join('、') + ' 专家' : '无专家门槛达标') +
+        '；AI 融合层' + (aiOn.length ? '启用 ' + aiOn.join('、') : '无市场达到启用门槛'));
+      await runAnalysis();
+    } catch (e) {
+      toast('训练失败：' + e.message, true);
+      setStatus('训练失败', 'err');
+      if (btn) { btn.disabled = false; btn.textContent = '重新训练市场专家 + AI 层'; }
+    }
+  }
+
+  // 联赛 pill：同联赛「X 联赛内部」；跨联赛显示强度修正倍数
+  function leaguePill(f) {
+    const hl = f.homeLeague, al = f.awayLeague;
+    if (hl && al && hl === al) {
+      return '<span class="pill" title="同联赛对阵，联赛强度自动抵消，预测只由两队实力决定">' +
+        esc(hl) + ' 联赛内部</span>';
+    }
+    if (hl && al && hl !== al) {
+      const tip = f.leagueDynamic
+        ? '跨联赛对阵：强度已按 ' + (f.leagueGames || 0) + ' 场跨联赛比赛动态校准，λ 按强度比修正（主队视角）'
+        : '跨联赛对阵：当前使用配置中的固定强度，λ 按强度比修正（主队视角）';
+      return '<span class="pill gold" title="' + tip + '">' +
+        esc(hl) + ' vs ' + esc(al) + ' · 强度修正 ×' + num(f.leagueRatio) + '</span>';
+    }
+    if (hl) return '<span class="pill" title="主队所属联赛">' + esc(hl) + '</span>';
+    if (al) return '<span class="pill" title="客队所属联赛">' + esc(al) + '</span>';
+    return '';
+  }
+
+  function heroCard(d) {
+    const f = d.fixture, L = d.lambdas, o = d.outcomes;
+    const rk = Object.fromEntries((d.rank || []).map((r) => [r.team, r]));
+    const rH = rk[f.home] || {}, rA = rk[f.away] || {};
+    const tags = ['<span class="pill">' + d.meta.dataMatches + ' 场样本</span>'];
+    if (f.neutral) tags.push('<span class="pill">中立场</span>');
+    const lgTag = leaguePill(f);
+    if (lgTag) tags.push(lgTag);
+    if (Number(d.drawBoost) > 1.0001) {
+      tags.push('<span class="pill" title="独立泊松会系统性低估平局，模型按拟合数据自适应上调平局概率（矩阵级补偿，比分/让球/总进球全部自洽）">平局校准 ×' + num(d.drawBoost, 3) + '</span>');
+    }
+    const hAtt = Number(f.homeAttAdj) || 1, hDef = Number(f.homeDefAdj) || 1;
+    const aAtt = Number(f.awayAttAdj) || 1, aDef = Number(f.awayDefAdj) || 1;
+    if (hAtt !== 1 || hDef !== 1) {
+      tags.push('<span class="pill">主队修正 进球 ×' + num(hAtt, 2) + ' · 失球 ×' + num(hDef, 2) + '</span>');
+    }
+    if (aAtt !== 1 || aDef !== 1) {
+      tags.push('<span class="pill">客队修正 进球 ×' + num(aAtt, 2) + ' · 失球 ×' + num(aDef, 2) + '</span>');
+    }
+
+    const seg = (cls, p, label) =>
+      '<div class="prob-seg ' + cls + '" style="width:' + (p * 100).toFixed(2) + '%">' +
+        '<span class="v">' + pct(p) + '</span>' +
+        (p > 0.085 ? '<span class="k">' + label + '</span>' : '') +
+      '</div>';
+
+    return '<section class="card hero span-12">' +
+      '<div class="hero-top">' +
+        '<span>' + esc(d.meta.dataName) + ' · 参考日 ' + d.meta.refDate +
+        ' · 联赛场均 ' + num(d.meta.leagueAvg, 2) + ' 球</span>' +
+        '<span class="tags">' + tags.join('') + '</span>' +
+      '</div>' +
+      '<div class="hero-body">' +
+        '<div class="team home">' +
+          tbadge(f.home, 'crest-lg') +
+          '<span class="name" data-open-team="' + esc(f.home) + '" title="点击查看 ' + esc(f.home) + ' 的球队卡">' + esc(f.home) + '</span>' +
+          '<span class="lam">λ <b>' + num(L.home) + '</b> · 进攻指数 <b>' + num(rH.attack) + '</b></span>' +
+        '</div>' +
+        '<div class="score-box">' +
+          '<div class="score"><span class="h">' + Math.round(L.home) + '</span>' +
+          '<em>:</em><span class="a">' + Math.round(L.away) + '</span></div>' +
+          '<div class="caption">预测比分</div>' +
+        '</div>' +
+        '<div class="team away">' +
+          tbadge(f.away, 'crest-lg') +
+          '<span class="name" data-open-team="' + esc(f.away) + '" title="点击查看 ' + esc(f.away) + ' 的球队卡">' + esc(f.away) + '</span>' +
+          '<span class="lam">λ <b>' + num(L.away) + '</b> · 进攻指数 <b>' + num(rA.attack) + '</b></span>' +
+        '</div>' +
+      '</div>' +
+      '<div class="prob-wrap"><div class="prob-bar">' +
+        seg('home', o.home.p, '主胜') + seg('draw', o.draw.p, '平局') + seg('away', o.away.p, '客胜') +
+      '</div></div>' +
+      '<div class="hero-foot" id="heroFoot">' + HERO_FOOT_HTML + '</div>' +
+    '</section>';
+  }
+
+  const HERO_FOOT_HTML =
+    '<button class="log-btn" data-act="log" type="button">＋ 记下赛果</button>' +
+    '<span class="log-note">踢完了？把实际比分记入数据源，模型会自动重新拟合</span>';
+
+  // ---------------------------------------------------------------- 记下赛果
+  function todayIso() {
+    const t = new Date();
+    const p = (x) => (x < 10 ? '0' + x : '' + x);
+    return t.getFullYear() + '-' + p(t.getMonth() + 1) + '-' + p(t.getDate());
+  }
+
+  function openLogForm() {
+    const d = state.result;
+    const foot = $('#heroFoot');
+    if (!d || !foot) return;
+    const f = d.fixture;
+    foot.innerHTML =
+      '<div class="log-form">' +
+        '<span class="lg-label">记下赛果</span>' +
+        '<input class="lg-date" type="date" value="' + todayIso() + '" title="比赛日期">' +
+        '<span class="lg-team">' + esc(f.home) + '</span>' +
+        '<input class="lg-hg" type="number" min="0" max="30" inputmode="numeric" placeholder="0" title="主队进球">' +
+        '<span class="lg-dash">-</span>' +
+        '<input class="lg-ag" type="number" min="0" max="30" inputmode="numeric" placeholder="0" title="客队进球">' +
+        '<span class="lg-team">' + esc(f.away) + '</span>' +
+        '<span class="lg-ht" title="半场比分（可选）：填了模型会用它校准上半场进球占比">半 ' +
+          '<input class="lg-hth" type="number" min="0" max="30" inputmode="numeric" placeholder="—">' +
+          '<span class="lg-dash">-</span>' +
+          '<input class="lg-hta" type="number" min="0" max="30" inputmode="numeric" placeholder="—">' +
+        '</span>' +
+        '<button class="lg-save" data-act="log-save" type="button">记入数据源</button>' +
+        '<button class="lg-cancel" data-act="log-cancel" type="button">取消</button>' +
+      '</div>';
+    const hg = foot.querySelector('.lg-hg');
+    if (hg) hg.focus();
+  }
+
+  function closeLogForm() {
+    const foot = $('#heroFoot');
+    if (foot) foot.innerHTML = HERO_FOOT_HTML;
+  }
+
+  async function saveLoggedResult() {
+    const d = state.result;
+    const foot = $('#heroFoot');
+    if (!d || !foot) return;
+    const box = foot.querySelector('.log-form');
+    if (!box) return;
+    const f = d.fixture;
+    const date = normDate(box.querySelector('.lg-date').value);
+    const hg = parseInt(box.querySelector('.lg-hg').value, 10);
+    const ag = parseInt(box.querySelector('.lg-ag').value, 10);
+    if (!date) { toast('日期不对，要 YYYY-MM-DD', true); return; }
+    if (!(hg >= 0 && hg <= 30) || !(ag >= 0 && ag <= 30)) {
+      toast('两个比分都要填，0~30 之间', true);
+      return;
+    }
+    const hth = box.querySelector('.lg-hth').value.trim();
+    const hta = box.querySelector('.lg-hta').value.trim();
+    let ht = '';
+    if (hth !== '' || hta !== '') {
+      const a = parseInt(hth, 10);
+      const b = parseInt(hta, 10);
+      if (!(a >= 0 && a <= 30) || !(b >= 0 && b <= 30)) {
+        toast('半场比分两个数字都要填，0~30 之间', true);
+        return;
+      }
+      if (a > hg || b > ag) { toast('半场比分不能大于全场比分', true); return; }
+      ht = a + '-' + b;
+    }
+    const btn = box.querySelector('.lg-save');
+    if (btn.disabled) return;
+    btn.disabled = true;
+    btn.textContent = '保存中…';
+    try {
+      if (state.params.dataFile === MANUAL_KEY) {
+        const dup = state.matches.some((x) => String(x.date) === date && x.home === f.home &&
+          x.away === f.away && Number(x.hg) === hg && Number(x.ag) === ag);
+        if (dup) throw new Error('这场已经在录入列表里了');
+        state.matches.push({ date: date, home: f.home, away: f.away, hg: hg, ag: ag, ht: ht });
+        state.matches.sort((a, b) => String(a.date).localeCompare(String(b.date)));
+        saveManual();
+        renderManual();
+        paintDatasetMeta(MANUAL_KEY);
+        toast('已记下 ' + f.home + ' ' + hg + '-' + ag + ' ' + f.away + '（本地录入）');
+      } else {
+        await api('/api/match/add', {
+          dataFile: state.params.dataFile,
+          date: date, home: f.home, away: f.away, hg: hg, ag: ag, ht: ht || null,
+        });
+        refreshDatasets();
+        toast('已记下 ' + f.home + ' ' + hg + '-' + ag + ' ' + f.away + '，数据文件已备份');
+      }
+      state.pending = false;
+      runAnalysis();
+    } catch (e) {
+      btn.disabled = false;
+      btn.textContent = '记入数据源';
+      toast(e.message, true);
+    }
+  }
+
+  // ---------------------------------------------------------------- 历史交锋
+  function h2hBlock(d) {
+    const h = d.h2h || { games: 0, recent: [] };
+    if (!h.games) {
+      return '<div class="h2h-empty">' +
+        '<span class="big">∅</span>' +
+        '<div>两队在当前数据源里还没有交手记录</div>' +
+        '<div class="s">赛后点上方「记下赛果」，下一场就会出现在这里</div></div>';
+    }
+    const f = d.fixture;
+    const row = (m) => {
+      const cls = m.res === 'W' ? 'W' : (m.res === 'D' ? 'D' : 'L');
+      const txt = { W: '胜', D: '平', L: '负' }[m.res];
+      return '<div class="h2h-row">' +
+        '<span class="fr ' + cls + '">' + txt + '</span>' +
+        '<span class="h2h-date">' + esc(m.date) + '</span>' +
+        '<span class="h2h-pair">' +
+          '<span class="team-link" data-open-team="' + esc(m.home) + '" title="点击查看 ' + esc(m.home) + ' 的球队卡">' + esc(m.home) + '</span>' +
+          ' <b>' + m.hg + '-' + m.ag + '</b> ' +
+          '<span class="team-link" data-open-team="' + esc(m.away) + '" title="点击查看 ' + esc(m.away) + ' 的球队卡">' + esc(m.away) + '</span>' +
+        '</span>' +
+      '</div>';
+    };
+    return '<div class="h2h-kpis">' +
+        '<div class="h2h-kpi"><div class="k">交手</div><div class="v">' + h.games + '</div><div class="s">场</div></div>' +
+        '<div class="h2h-kpi green"><div class="k">' + esc(f.home) + ' 胜</div><div class="v">' +
+          h.homeWins + '</div><div class="s">场均进 ' + num(h.avgHome) + '</div></div>' +
+        '<div class="h2h-kpi"><div class="k">平局</div><div class="v">' + h.draws + '</div><div class="s">均进 ' +
+          num(h.avgHome) + ' / ' + num(h.avgAway) + '</div></div>' +
+        '<div class="h2h-kpi blue"><div class="k">' + esc(f.away) + ' 胜</div><div class="v">' +
+          h.awayWins + '</div><div class="s">场均进 ' + num(h.avgAway) + '</div></div>' +
+        '<div class="h2h-kpi gold"><div class="k">场均总进球</div><div class="v">' +
+          num(h.avgHome + h.avgAway) + '</div><div class="s">双方合计</div></div>' +
+      '</div>' +
+      '<div class="h2h-list">' + h.recent.map(row).join('') + '</div>' +
+      '<p class="card-note" style="margin:10px 0 0">胜/平/负按当前对阵的主客视角统计，最多显示最近 8 次交手。</p>';
+  }
+
+  // ---------------------------------------------------------------- 近期状态
+  // 最近 5 场战绩 + 一键折算进赛前修正。模型本身不自动使用状态项：
+  // 120 天时间衰减已吸收状态信息，样本外评估显示再加显式状态项没有增益。
+  function recentFormBlock(d) {
+    const rf = d.recentForm;
+    if (!rf || !rf.home || !rf.away) return '<div class="dim">—</div>';
+    const side = (key, name) => {
+      const r = rf[key];
+      if (!r || !r.n) {
+        return '<div class="rf-side">' +
+          '<div class="rf-head"><span class="rf-team">' + esc(name) + '</span></div>' +
+          '<div class="rf-sum dim">数据源里还没有该队的比赛</div></div>';
+      }
+      const chips = r.games.map((g) =>
+        '<span class="rf-chip ' + g.res + '" title="' + esc(g.date) + ' · ' + g.venue + '场对阵 ' +
+          esc(g.opp) + ' · ' + esc(g.score) + '">' + { W: '胜', D: '平', L: '负' }[g.res] + '</span>').join('');
+      const fr = r.points / (r.n * 3);
+      const tone = fr >= 0.65 ? 'hot' : (fr <= 0.30 ? 'cold' : '');
+      const toneTxt = fr >= 0.65 ? '状态火热' : (fr <= 0.30 ? '状态低迷' : '状态中性');
+      return '<div class="rf-side">' +
+        '<div class="rf-head">' +
+          '<span class="rf-team">' + esc(name) + '</span>' +
+          '<span class="rf-sum">近 ' + r.n + ' 场 <b>' + r.w + '胜' + r.d + '平' + r.l + '负</b>' +
+            ' · 场均进 <b>' + num(r.gfAvg) + '</b> 失 <b>' + num(r.gaAvg) + '</b>' +
+            ' · <span class="rf-tone ' + tone + '">' + toneTxt + '</span></span>' +
+        '</div>' +
+        '<div class="rf-games">' + chips + '</div>' +
+        '<div class="rf-act">' +
+          '<button class="rf-btn" type="button" data-act="form-adj" data-side="' + key + '">按状态自动修正</button>' +
+        '</div>' +
+      '</div>';
+    };
+    return '<div class="rf-wrap">' + side('home', d.fixture.home) + side('away', d.fixture.away) + '</div>' +
+      '<p class="fx-note">模型靠 120 天时间衰减吸收状态信息（1324 场样本外评估显示再加显式状态项没有增益），' +
+      '所以状态不自动进模型。想手动折算：点「按状态自动修正」，近 5 场积分率 ≥65% 记「状态火热」、' +
+      '≤30% 记「近期状态差」，写入赛前修正后立即重算，可随时取消。</p>';
+  }
+
+  function autoFormAdj(side) {
+    const d = state.result;
+    const r = d && d.recentForm && d.recentForm[side];
+    if (!r || !r.n) { toast('这场比赛没有近期战绩', true); return; }
+    const a = adjSide(side);
+    delete a.picks.hot;
+    delete a.picks.bad;
+    const fr = r.points / (r.n * 3);
+    const team = side === 'home' ? d.fixture.home : d.fixture.away;
+    const line = team + ' 近 ' + r.n + ' 场 ' + r.w + '胜' + r.d + '平' + r.l + '负';
+    if (fr >= 0.65) {
+      a.picks.hot = 1;
+      toast(line + '，已按「状态火热」计入修正');
+    } else if (fr <= 0.30) {
+      a.picks.bad = 1;
+      toast(line + '，已按「近期状态差」计入修正');
+    } else {
+      toast(line + '，状态中性，未做修正');
+    }
+    renderAdj();
+    schedule(120);
+  }
+
+  // ---------------------------------------------------------------- 赛前情报
+  // 从 FotMob 抓预计首发与伤停（后端 intel.py），折算成赛前修正建议。
+  // 显式动作触发：点按钮才发请求（首次可能 10~60 秒），不影响主分析速度。
+  function intelKey() {
+    return (state.params.home || '') + '|' + (state.params.away || '');
+  }
+
+  const INTEL_TYPE = {
+    predicted: '预计首发',
+    standard: '官方首发',
+    squad: '常规首发 · 估算',
+  };
+
+  function intelBlock() {
+    const it = state.intel;
+    const fresh = it && it.key === intelKey();
+    if (!state.params.home || !state.params.away || !fresh) {
+      return '<div class="intel-empty">' +
+        '<div class="intel-intro">从 FotMob 抓取两队的预计首发与伤停名单，按「锋线 / 中场 / 防线 / 门将」' +
+        '评分算出对位差，再折算成赛前修正系数。抓取失败不影响主分析。</div>' +
+        '<div class="intel-act">' +
+          '<button class="rf-btn" data-act="intel-load" type="button">获取赛前情报</button>' +
+          '<span class="card-note">首次约 10~60 秒（FotMob 页面较大），5 分钟内重复查看直接读缓存</span>' +
+        '</div></div>';
+    }
+    if (it.phase === 'loading') {
+      return '<div class="intel-empty"><div class="intel-loading"><i></i>正在抓取 FotMob 数据…' +
+        '<span class="intel-wait" id="intel-wait">0 秒</span>' +
+        '<span class="card-note">一般 10~60 秒；超时或限流会自动重试并回退最近缓存，请耐心等待</span></div></div>';
+    }
+    if (it.phase === 'error') {
+      const noMap = /队名对照里没有「([^」]+)」/.exec(it.error || '');
+      const mapRow = noMap
+        ? '<div class="intel-map-row">' +
+            '<span class="intel-map-label">绑定 ' + esc(noMap[1]) + ' 的 FotMob 英文名</span>' +
+            '<input class="intel-map-cn" type="hidden" value="' + esc(noMap[1]) + '">' +
+            '<input class="intel-map-en" placeholder="例如 Manchester City" spellcheck="false">' +
+            '<button class="rf-btn" data-act="intel-map-save" type="button">绑定并重试</button>' +
+          '</div>'
+        : '';
+      return '<div class="intel-error">' +
+        '<div class="intel-err-text">' + esc(it.error) + '</div>' + mapRow +
+        '<button class="rf-btn ghost" data-act="intel-load" type="button">重试</button></div>';
+    }
+    return intelResult(it.data);
+  }
+
+  function intelResult(x) {
+    const m = x.match || {};
+    const hp = x.home || {}, ap = x.away || {};
+    const mh = (x.mapped && x.mapped.home) || {}, ma = (x.mapped && x.mapped.away) || {};
+    const hn = mh.cn || m.home || '主队';
+    const an = ma.cn || m.away || '客队';
+    const dateTxt = String(m.date || '').slice(0, 10);
+    const mode = INTEL_TYPE[m.lineupType] || '';
+    const cache = x.cache || {};
+    const gotTxt = String(cache.cachedAt || '').slice(11, 16);
+    const staleBar = cache.stale
+      ? '<div class="intel-stale"><span>实时抓取失败（超时或 FotMob 限流），以下是 ' +
+          esc(String(cache.cachedAt || '较早')).slice(0, 16) + ' 的缓存结果，仅供参考。</span>' +
+          '<button class="rf-btn ghost" data-act="intel-load" data-force="1" type="button">重新获取</button></div>'
+      : '';
+    const head = '<div class="intel-meta">' +
+      '<span class="pill">' + esc(m.league || '赛事未知') + '</span>' +
+      (dateTxt ? '<span class="pill">' + esc(dateTxt) + ' UTC</span>' : '') +
+      (mode ? '<span class="pill ' + (m.lineupType === 'squad' ? 'gold' : 'green') + '">' + esc(mode) + '</span>' : '') +
+      (gotTxt && !cache.stale ? '<span class="pill">获取于 ' + esc(gotTxt) + '</span>' : '') +
+      (cache.stale ? '' : '<button class="intel-refetch" data-act="intel-load" data-force="1" type="button">重新获取</button>') +
+      (m.lineupType === 'squad'
+        ? '<span class="card-note">本场预计首发尚未发布（一般赛前 1~2 天更新），以下为两队当前常规首发与伤停画像</span>'
+        : '') +
+    '</div>';
+
+    const gcell = (p, k) => (p.groups && p.groups[k] != null ? num(p.groups[k], 2) : '—');
+    const star = (v) => (v == null ? '' : '<span class="intel-star">' + num(v, 2) + '</span>');
+    const cmpRow = (label, hv, av) =>
+      '<tr><td class="strong">' + label + '</td>' +
+      '<td class="mono">' + (hv || '—') + '</td>' +
+      '<td class="mono">' + (av || '—') + '</td></tr>';
+    const table = '<div class="table-wrap"><table class="data intel-cmp">' +
+      '<thead><tr><th>对位</th><th>' + esc(hn) + '</th><th>' + esc(an) + '</th></tr></thead>' +
+      '<tbody>' +
+        cmpRow('阵型', esc(hp.formation || '—'), esc(ap.formation || '—')) +
+        cmpRow('锋线', gcell(hp, 'att'), gcell(ap, 'att')) +
+        cmpRow('中场', gcell(hp, 'mid'), gcell(ap, 'mid')) +
+        cmpRow('防线', gcell(hp, 'def'), gcell(ap, 'def')) +
+        cmpRow('门将', gcell(hp, 'gk'), gcell(ap, 'gk')) +
+        cmpRow('综合均分', star(hp.avg), star(ap.avg)) +
+        cmpRow('短板（<6.6）', String(hp.weak == null ? '—' : hp.weak + ' 人'),
+          String(ap.weak == null ? '—' : ap.weak + ' 人')) +
+      '</tbody></table></div>';
+
+    const absent = (p, name) => {
+      const list = p.absent || [];
+      if (!list.length) return '<div class="intel-side"><div class="intel-side-head">' + esc(name) + '</div>' +
+        '<div class="intel-none">暂无伤停记录</div></div>';
+      const rows = list.slice(0, 8).map((a) =>
+        '<div class="intel-abs' + (a.key ? ' key' : '') + '">' +
+          '<span class="intel-abs-name">' + esc(a.name) + '</span>' +
+          (a.rating != null ? '<span class="intel-abs-score">' + num(a.rating, 2) + '</span>' : '') +
+          '<span class="intel-abs-note">' + esc([a.type, a.return].filter(Boolean).join(' · ')) + '</span>' +
+        '</div>').join('');
+      return '<div class="intel-side"><div class="intel-side-head">' + esc(name) + '</div>' + rows + '</div>';
+    };
+
+    const s = x.suggest || {};
+    const pctEdge = (v) => (v == null ? '—' : (v >= 0 ? '+' : '') + (v * 100).toFixed(1) + '%');
+    const adjLine = '<div class="intel-adj">' +
+      '<div class="intel-adj-row"><span class="intel-adj-team">' + esc(hn) + '</span>' +
+        '<span class="intel-adj-kv">进球 <b>×' + num(s.homeAttAdj, 2) + '</b></span>' +
+        '<span class="intel-adj-kv">失球 <b>×' + num(s.homeDefAdj, 2) + '</b></span>' +
+        '<span class="intel-adj-edge">对位差 ' + pctEdge(s.edgeHome) + '</span></div>' +
+      '<div class="intel-adj-row"><span class="intel-adj-team">' + esc(an) + '</span>' +
+        '<span class="intel-adj-kv">进球 <b>×' + num(s.awayAttAdj, 2) + '</b></span>' +
+        '<span class="intel-adj-kv">失球 <b>×' + num(s.awayDefAdj, 2) + '</b></span>' +
+        '<span class="intel-adj-edge">对位差 ' + pctEdge(s.edgeAway) + '</span></div>' +
+      '<div class="intel-adj-act">' +
+        '<button class="rf-btn" data-act="intel-adj" type="button">应用为赛前修正</button>' +
+        '<span class="card-note">对位差是「锋线+中场均分 ≈ 对方防线均分」的评分差，含伤停扣减；点应用后可在左侧微调</span>' +
+      '</div></div>';
+
+    const basisNote = (hp.basis === 'value' || ap.basis === 'value')
+      ? '<p class="fx-note">部分球员没有赛季评分，已用身价折算估算分（幅度已打折）。</p>' : '';
+    return staleBar + head + table +
+      '<div class="intel-absent">' + absent(hp, hn) + absent(ap, an) + '</div>' +
+      adjLine + basisNote;
+  }
+
+  async function loadIntel(force) {
+    const it = state.intel;
+    const key = intelKey();
+    if (!force && it && it.phase === 'loading' && it.key === key) return;
+    if (!state.params.home || !state.params.away) return;
+    state.intel = { key: key, phase: 'loading' };
+    if (state.result) renderAnalysis(state.result);
+    // 加载计时：只更新小节点文字，不重绘整页
+    const t0 = Date.now();
+    const timer = setInterval(() => {
+      const el = document.getElementById('intel-wait');
+      const cur = state.intel;
+      if (!el || !cur || cur.key !== key || cur.phase !== 'loading') {
+        clearInterval(timer);
+        return;
+      }
+      el.textContent = Math.round((Date.now() - t0) / 1000) + ' 秒';
+    }, 1000);
+    try {
+      const q = '/api/intel?home=' + encodeURIComponent(state.params.home) +
+        '&away=' + encodeURIComponent(state.params.away) + (force ? '&refresh=1' : '');
+      const d = await api(q);
+      state.intel = { key: key, phase: 'done', data: d };
+    } catch (e) {
+      state.intel = { key: key, phase: 'error', error: e.message };
+    }
+    clearInterval(timer);
+    if (state.result) renderAnalysis(state.result);
+  }
+
+  function applyIntelAdj() {
+    const it = state.intel;
+    if (!it || it.phase !== 'done' || it.key !== intelKey()) return;
+    const s = it.data.suggest || {};
+    ['home', 'away'].forEach((side) => {
+      const a = adjSide(side);
+      a.picks = {};                    // 清掉旧预设，避免与对位修正重复叠加
+      a.att = Number(s[side + 'AttAdj']) || 1;
+      a.def = Number(s[side + 'DefAdj']) || 1;
+    });
+    renderAdj();
+    schedule(120);
+    toast('已应用赛前情报修正：' + state.params.home + ' 进球 ×' + num(s.homeAttAdj, 2) +
+      ' · ' + state.params.away + ' 进球 ×' + num(s.awayAttAdj, 2));
+  }
+
+  async function saveIntelMap(btn) {
+    const row = btn.closest('.intel-map-row');
+    if (!row) return;
+    const cn = row.querySelector('.intel-map-cn').value.trim();
+    const en = row.querySelector('.intel-map-en').value.trim();
+    if (!en) { toast('先填 FotMob 英文名', true); return; }
+    btn.disabled = true;
+    try {
+      const r = await api('/api/teammap', { cn: cn, en: en });
+      toast('已绑定：' + r.cn + ' → ' + r.en);
+      loadIntel();
+    } catch (e) {
+      btn.disabled = false;
+      toast('绑定失败：' + e.message, true);
+    }
+  }
+
+  function kpiRow(d) {
+    const L = d.lambdas, v = d.verdict;
+    return '<div class="kpis span-12">' +
+      '<div class="kpi"><div class="k">预期总进球</div><div class="v">' + num(L.total) +
+        '</div><div class="s">主 ' + num(L.home) + ' · 客 ' + num(L.away) + '</div></div>' +
+      '<div class="kpi ' + (L.diff >= 0 ? 'green' : 'blue') + '"><div class="k">净胜球期望</div><div class="v">' +
+        signed(L.diff) + '</div><div class="s">' + (L.diff >= 0 ? '主队占优' : '客队占优') + '</div></div>' +
+      '<div class="kpi gold"><div class="k">最可能比分</div><div class="v">' + v.topScore +
+        '</div><div class="s">领先优势 ' + pct((d.scores[0] ? d.scores[0].p : 0)) + '</div></div>' +
+      '<div class="kpi"><div class="k">竞彩让球推荐</div><div class="v">' + fmtLine(v.hcapPick.line) +
+        '</div><div class="s">让胜 ' + pct(v.hcapPick.pWin) + ' · 让负 ' + pct(v.hcapPick.pLose) + '</div></div>' +
+    '</div>';
+  }
+
+  function oneXTwo(d) {
+    const o = d.outcomes;
+    state.prob = { home: o.home.p, draw: o.draw.p, away: o.away.p };
+    const row = (key, label, x) =>
+      '<tr data-outcome="' + key + '">' +
+        '<td class="strong">' + label + '</td>' +
+        '<td class="mono strong">' + pct(x.p) + '</td>' +
+        '<td class="mono">' + odd(x.fair) + '</td>' +
+        '<td><input class="odds-input" data-key="1x2:' + key + '" placeholder="—" inputmode="decimal"></td>' +
+        '<td class="ev-cell dim">—</td>' +
+        '<td class="kelly-cell dim">—</td>' +
+      '</tr>';
+    return '<div class="table-wrap"><table class="data">' +
+      '<thead><tr><th>结果</th><th>概率</th><th>公平</th><th>市场赔率</th><th>期望</th><th>凯利</th></tr></thead>' +
+      '<tbody>' + row('home', '主胜', o.home) + row('draw', '平局', o.draw) + row('away', '客胜', o.away) +
+      '</tbody></table></div>' +
+      '<p class="card-note" style="margin:12px 0 0">期望为正说明市场赔率高于模型概率隐含的价值；' +
+      '凯利建议取 1/4 注。</p>';
+  }
+
+  function heatmap(d) {
+    const M = d.matrix;
+    const n = M.length;
+    const flat = M.flat();
+    const max = Math.max.apply(null, flat) || 1;
+    let best = { p: -1, i: 0, j: 0 };
+    const cells = [];
+    for (let i = 0; i < n; i++) {
+      for (let j = 0; j < n; j++) {
+        const p = M[i][j];
+        if (p > best.p) best = { p: p, i: i, j: j };
+        cells.push({ p: p, i: i, j: j });
+      }
+    }
+    const alpha = (p) => 0.035 + 0.92 * Math.pow(p / max, 0.65);
+
+    let html = '<div class="heat" style="grid-template-columns:20px repeat(' + n + ',minmax(0,1fr))">';
+    html += '<span></span>';
+    for (let i = 0; i < n; i++) html += '<span class="heat-axis">' + i + '</span>';
+    for (let i = 0; i < n; i++) {
+      html += '<span class="heat-axis y">' + i + '</span>';
+      for (let j = 0; j < n; j++) {
+        const p = M[i][j];
+        const cls = 'cell' + (i === j ? ' diag' : '') +
+          (i === best.i && j === best.j ? ' peak' : '');
+        html += '<div class="' + cls + '" style="--a:' + alpha(p).toFixed(3) + '" ' +
+          'title="' + esc(d.fixture.home) + ' ' + i + ' - ' + j + ' ' + esc(d.fixture.away) +
+          ' · ' + pct(p, 2) + '"></div>';
+      }
+    }
+    html += '</div>';
+    html += '<div class="heat-axis-label"><span>↑ 主队进球</span><span>客队进球 →</span></div>';
+    return html;
+  }
+
+  function hcapIntTable(d) {
+    const pick = d.verdict.hcapPick;
+    const rows = d.hcapInt.map((h) => {
+      const best = Math.max(h.pWin, h.pDraw, h.pLose);
+      return '<tr' + (h.line === pick.line ? ' class="is-value"' : '') + '>' +
+        '<td class="strong mono">' + esc(d.fixture.home) + ' ' + fmtLine(h.line) +
+          (h.line === pick.line ? ' <span class="adv-tag">推荐</span>' : '') + '</td>' +
+        '<td class="mono ' + (h.pWin === best ? 'pos' : '') + '">' + pct(h.pWin) + '</td>' +
+        '<td class="mono ' + (h.pDraw === best ? 'pos' : '') + '">' + pct(h.pDraw) + '</td>' +
+        '<td class="mono ' + (h.pLose === best ? 'pos' : '') + '">' + pct(h.pLose) + '</td>' +
+        '<td class="mono dim">' + odd(h.fairWin) + ' / ' + odd(h.fairDraw) + ' / ' + odd(h.fairLose) + '</td>' +
+      '</tr>';
+    }).join('');
+    return '<div class="table-wrap"><table class="data">' +
+      '<thead><tr><th>让球</th><th>让胜</th><th>让平</th><th>让负</th><th>公平赔率</th></tr></thead>' +
+      '<tbody>' + rows + '</tbody></table></div>' +
+      '<p class="card-note" style="margin:10px 0 0">让球数加到主队比分上：-1 表示主队先让一球。' +
+      '推荐线取模型公平让球线最近的整数让球。</p>';
+  }
+
+  function goalsTable(d) {
+    const rows = d.goals || [];
+    const pick = d.verdict.goalPick || {};
+    const max = Math.max.apply(null, rows.map((r) => r.p)) || 1;
+    const body = rows.map((r) => {
+      const on = String(r.k) === String(pick.k);
+      const w = Math.max(2, (r.p / max) * 100);
+      return '<tr' + (on ? ' class="is-value"' : '') + '>' +
+        '<td class="strong mono">' + (r.k === '7+' ? '7+ 球' : r.k + ' 球') + '</td>' +
+        '<td><span class="goal-track"><i style="width:' + w.toFixed(1) + '%"></i></span></td>' +
+        '<td class="mono strong">' + pct(r.p) + '</td>' +
+        '<td class="mono">' + odd(r.fair) + '</td>' +
+      '</tr>';
+    }).join('');
+    return '<div class="table-wrap"><table class="data">' +
+      '<thead><tr><th>选项</th><th>概率分布</th><th>概率</th><th>公平赔率</th></tr></thead>' +
+      '<tbody>' + body + '</tbody></table></div>' +
+      '<p class="card-note" style="margin:10px 0 0">竞彩总进球数共 8 个选项，总进球 7 球及以上统一按 7+ 结算。</p>';
+  }
+
+  function scoreList(d) {
+    const list = (d.scores || []).slice(0, 8);
+    const so = d.scoreOther || null;
+    const others = so ? [['胜其他', so.home], ['平其他', so.draw], ['负其他', so.away]] : [];
+    const max = Math.max.apply(null, list.map((s) => s.p)
+      .concat(others.map((x) => x[1].p))) || 1;
+    const body = list.map((s, i) =>
+      '<div class="score-item' + (i === 0 ? ' is-top' : '') + '">' +
+        '<span class="sc">' + s.score + '</span>' +
+        '<span class="track"><i style="width:' + Math.max(2, (s.p / max) * 100) + '%"></i></span>' +
+        '<span class="pc">' + pct(s.p, 2) + '</span>' +
+      '</div>').join('');
+    const rest = others.map((x) =>
+      '<div class="score-item is-other">' +
+        '<span class="sc">' + x[0] + '</span>' +
+        '<span class="track"><i style="width:' + Math.max(2, (x[1].p / max) * 100) + '%"></i></span>' +
+        '<span class="pc">' + pct(x[1].p, 2) + '</span>' +
+      '</div>').join('');
+    return '<div class="score-list">' + body + rest + '</div>' +
+      '<p class="card-note" style="margin:10px 0 0">竞彩比分共 31 个选项，表中未列出的比分统一归入「胜其他 / 平其他 / 负其他」。</p>';
+  }
+
+  function verdictBlock(d) {
+    const f = d.fixture, L = d.lambdas, v = d.verdict, o = d.outcomes;
+    const leanText = v.lean.key === 'home'
+      ? '主胜 <span class="hl-green">' + pct(v.lean.p) + '</span>'
+      : v.lean.key === 'away'
+        ? '客胜 <span class="hl-blue">' + pct(v.lean.p) + '</span>'
+        : '平局 <span class="hl-gold">' + pct(v.lean.p) + '</span>';
+    const items = [
+      '<b>胜负倾向：</b>' + leanText + '，三项概率 ' +
+        pct(o.home.p) + ' / ' + pct(o.draw.p) + ' / ' + pct(o.away.p) + '。',
+      '<b>预期比分：</b>' + esc(v.predScore) + ' 附近，最可能单比分 <span class="hl-gold">' +
+        v.topScore + '</span>（总进球期望 ' + num(L.total) + '）。',
+      '<b>竞彩让球胜平负：</b>' + esc(f.home) + ' ' + fmtLine(v.hcapPick.line) +
+        '（让胜 ' + pct(v.hcapPick.pWin) + ' / 让平 ' + pct(v.hcapPick.pDraw) +
+        ' / 让负 ' + pct(v.hcapPick.pLose) + '）。负号 = 主队先让球。',
+      '<b>竞彩总进球数：</b>最可能 <span class="hl-gold">' + String(v.goalPick.k) +
+        ' 球</span>（' + pct(v.goalPick.p) + '，公平赔率 ' + odd(v.goalPick.fair) + '）。',
+      '<b>竞彩半全场：</b>最可能 <span class="hl-gold">' + v.halfFullPick.key +
+        '</span>（' + pct(v.halfFullPick.p) + '，公平赔率 ' + odd(v.halfFullPick.fair) + '）。',
+    ];
+    return '<div class="verdict-list">' + items.map((t, i) =>
+      '<div class="verdict-item"><span class="idx">' + (i + 1) + '</span><span>' + t + '</span></div>'
+    ).join('') + '</div>';
+  }
+
+  // ---------------------------------------------------------------- 半场胜平负
+  function halfBlock(d) {
+    const h = d.half;
+    if (!h) return '<div class="h2h-empty"><div>这个结果没有半场推算数据</div></div>';
+    const o = h.outcomes;
+    const seg = (cls, p, label) =>
+      '<div class="prob-seg ' + cls + '" style="width:' + (p * 100).toFixed(2) + '%">' +
+        '<span class="v">' + pct(p) + '</span>' +
+        (p > 0.06 ? '<span class="k">' + label + '</span>' : '') +
+      '</div>';
+    const list = (h.scores || []).slice(0, 5);
+    const max = list.length ? list[0].p : 1;
+    const rows = list.map((s, i) =>
+      '<div class="score-item' + (i === 0 ? ' is-top' : '') + '">' +
+        '<span class="sc">' + s.score + '</span>' +
+        '<span class="track"><i style="width:' + Math.max(2, (s.p / max) * 100) + '%"></i></span>' +
+        '<span class="pc">' + pct(s.p, 2) + '</span>' +
+      '</div>').join('');
+    const kpis = [
+      ['半场期望', num(h.lambdas.home) + ' : ' + num(h.lambdas.away), '上半场进球期望', ''],
+      ['最可能比分', esc(h.topScore), '概率 ' + pct(h.scores[0].p), 'gold'],
+      ['半场 0-0', pct(h.score00), '两队半场都没进球', ''],
+      ['大 0.5 球', pct(h.over05), '半场至少 1 球', 'green'],
+      ['大 1.5 球', pct(h.over15), '半场至少 2 球', 'blue'],
+    ].map((x) => '<div class="kpi ' + x[3] + '"><div class="k">' + x[0] + '</div>' +
+      '<div class="v">' + x[1] + '</div><div class="s">' + x[2] + '</div></div>').join('');
+    const fair = (k, label) => label + ' ' + pct(o[k].p) + '（公平 ' + odd(o[k].fair) + '）';
+    return '<div class="half-wrap">' +
+      '<div>' +
+        '<div class="prob-bar half-bar">' +
+          seg('home', o.home.p, '主胜') + seg('draw', o.draw.p, '平局') + seg('away', o.away.p, '客胜') +
+        '</div>' +
+        '<div class="kpis half-kpis">' + kpis + '</div>' +
+      '</div>' +
+      '<div class="half-side">' +
+        '<div class="half-side-title">半场比分 Top 5</div>' +
+        '<div class="score-list">' + rows + '</div>' +
+        '<p class="half-fair">' + fair('home', '主') + ' · ' + fair('draw', '平') + ' · ' + fair('away', '客') + '</p>' +
+      '</div>' +
+    '</div>' +
+    '<p class="card-note" style="margin:10px 0 0">按上半场 45 分钟推算：进球期望取全场的 ' +
+      pct(h.share) + (h.basis
+        ? '（由 ' + h.basis + ' 场带半场比分的历史比赛估计）'
+        : '（数据里还没填半场比分，暂用常见值）') +
+      '；半场平局概率通常明显高于全场平局，适合与「竞彩半全场」对照。</p>';
+  }
+
+  // ---------------------------------------------------------------- 竞彩半全场
+  function halfFullBlock(d) {
+    const hf = d.halfFull;
+    if (!hf || !hf.rows) {
+      return '<div class="h2h-empty"><div>这个结果没有半全场数据</div></div>';
+    }
+    const rows = hf.rows;
+    const best = Math.max.apply(null, rows.map((r) => r.p)) || 1;
+    const cell = (r) =>
+      '<div class="hf-cell' + (r.p === best ? ' is-top' : '') + '">' +
+        '<span class="hf-k">' + r.key + '</span>' +
+        '<span class="hf-p">' + pct(r.p) + '</span>' +
+        '<span class="hf-o">' + odd(r.fair) + '</span>' +
+      '</div>';
+    const grid = ['<span class="hf-corner"></span>'];
+    ['全场胜', '全场平', '全场负'].forEach((t) => {
+      grid.push('<span class="hf-head">' + t + '</span>');
+    });
+    [['半场胜', 0], ['半场平', 1], ['半场负', 2]].forEach((x) => {
+      grid.push('<span class="hf-head y">' + x[0] + '</span>');
+      for (let b = 0; b < 3; b++) grid.push(cell(rows[x[1] * 3 + b]));
+    });
+    return '<div class="hf-grid">' + grid.join('') + '</div>' +
+      '<p class="card-note" style="margin:10px 0 0">每格为「半场 + 全场」：小字为公平赔率。' +
+      '按上半场 ' + pct(hf.share) + '、下半场 ' + pct(1 - hf.share) +
+      ' 的进球分配分两段推算，9 项合计 100%。</p>';
+  }
+
+  // ---------------------------------------------------------------- 数据总结
+  function summaryBlock(d) {
+    const f = d.fixture, L = d.lambdas, o = d.outcomes, v = d.verdict, m = d.meta;
+    const h = d.h2h || { games: 0 };
+    const rk = Object.fromEntries((d.rank || []).map((r) => [r.team, r]));
+    const rankNo = {};
+    (d.rank || []).forEach((r, i) => { rankNo[r.team] = i + 1; });
+    const rH = rk[f.home] || {}, rA = rk[f.away] || {};
+    const ps = [];
+
+    if (rH.attack != null && rA.attack != null) {
+      const gap = Math.abs(rH.overall - rA.overall) / Math.max(Math.min(rH.overall, rA.overall), 1e-9);
+      ps.push('<b>实力底子：</b>' + esc(f.home) + ' 进攻指数 ' + num(rH.attack) + '、防守指数 ' + num(rH.defense) +
+        '（越小越稳），实力榜第 ' + (rankNo[f.home] || '-') + '；' + esc(f.away) + ' 进攻指数 ' + num(rA.attack) +
+        '、防守指数 ' + num(rA.defense) + '，实力榜第 ' + (rankNo[f.away] || '-') + '。' +
+        (gap > 0.25 ? '整体实力差距明显，排名更容易兑现。'
+          : gap > 0.1 ? '整体实力有小差距，但不算一边倒。' : '整体实力接近，临场变量影响更大。'));
+    }
+
+    const stTxt = (s) => (s
+      ? esc(s.team) + ' 在' + esc(s.league) + ' ' + s.played + ' 场 ' + s.pts + ' 分，排第 ' +
+        s.rank + '/' + s.total + '（场均 ' + num(s.ppg, 2) + ' 分，净胜球 ' + (s.gd > 0 ? '+' : '') + s.gd + '）'
+      : null);
+    const stParts = [stTxt((d.standings || {}).home), stTxt((d.standings || {}).away)].filter(Boolean);
+    if (stParts.length) {
+      ps.push('<b>联赛排名：</b>' + stParts.join('；') +
+        '。按真实比赛结果统计的积分榜（只算同联赛内部比赛），详情见「联赛排名」页。');
+    }
+
+    const scH = (d.schedule || {}).home, scA = (d.schedule || {}).away;
+    if (scH && scA) {
+      const scTxt = (s, name) => esc(name) + ' 近 30 天 ' + s.last30 + ' 场（跨赛 ' + s.cross + '）' +
+        (s.daysSince != null ? '、距上一场 ' + s.daysSince + ' 天' : '');
+      const loadGap = scH.last30 - scA.last30;
+      ps.push('<b>赛程负担：</b>' + scTxt(scH, f.home) + '；' + scTxt(scA, f.away) + '。' +
+        (Math.abs(loadGap) >= 2
+          ? '两队近期比赛量差 ≥2 场，体能差异值得注意，可用左侧「轮换 / 体能」预设折算。'
+          : '两队近期比赛量接近，赛程因素影响有限。') +
+        '跨赛 = 欧冠 / 欧联 / 杯赛等跨联赛对阵（截至数据末日）；显式赛程项经样本外评估未进模型（见 README）。');
+    }
+
+    const avgGap = L.total - (m.leagueAvg || 0);
+    ps.push('<b>进球格局：</b>模型给出 ' + num(L.home) + ' : ' + num(L.away) + '，合计 <b>' +
+      num(L.total) + '</b> 球，' +
+      (avgGap > 0.3 ? '明显高于' : avgGap > 0.1 ? '略高于'
+        : avgGap < -0.3 ? '明显低于' : avgGap < -0.1 ? '略低于' : '接近') +
+      '联赛场均 ' + num(m.leagueAvg, 2) + ' 球' +
+      (avgGap > 0.1 ? '，更容易打出大球' : avgGap < -0.1 ? '，进球偏少' : '') + '。');
+
+    const sorted = [['主胜', o.home.p], ['平局', o.draw.p], ['客胜', o.away.p]].sort((a, b) => b[1] - a[1]);
+    const gapP = sorted[0][1] - sorted[1][1];
+    ps.push('<b>胜负判断：</b>' + sorted[0][0] + '概率最高（' + pct(sorted[0][1]) + '），' +
+      (sorted[0][1] > 0.52 ? '优势比较明显' : gapP < 0.06 ? '三项胶着、胜负难料' : '只是小幅倾向') +
+      '；最可能比分 ' + esc(v.topScore) + '（' + pct(d.scores.length ? d.scores[0].p : 0) + '）。');
+
+    if (d.half) {
+      const h1 = d.half.outcomes;
+      const h1s = [['主胜', h1.home.p], ['平局', h1.draw.p], ['客胜', h1.away.p]].sort((a, b) => b[1] - a[1]);
+      ps.push('<b>半场判断：</b>上半场 ' + h1s[0][0] + '概率最高（' + pct(h1s[0][1]) + '），三项 ' +
+        pct(h1.home.p) + ' / ' + pct(h1.draw.p) + ' / ' + pct(h1.away.p) +
+        '；最可能半场比分 ' + esc(d.half.topScore) + '（' + pct(d.half.scores[0].p) + '）' +
+        (d.half.topScore === '0-0' ? '。' : '，半场 0-0 概率 ' + pct(d.half.score00) + '。'));
+    }
+
+    ps.push('<b>竞彩参考：</b>让球推荐 ' + esc(f.home) + ' ' + fmtLine(v.hcapPick.line) +
+      '（让胜 ' + pct(v.hcapPick.pWin) + ' / 让平 ' + pct(v.hcapPick.pDraw) + ' / 让负 ' +
+      pct(v.hcapPick.pLose) + '）；总进球最可能 ' + String(v.goalPick.k) + ' 球（' +
+      pct(v.goalPick.p) + '）；半全场最可能 ' + v.halfFullPick.key + '（' +
+      pct(v.halfFullPick.p) + '），双方都进球 ' + pct(d.btts.p) + '。');
+
+    if (f.homeLeague && f.awayLeague && f.homeLeague !== f.awayLeague) {
+      const ls = f.leagueStrength || {};
+      let lgTxt = '<b>联赛修正：</b>' + esc(f.homeLeague) + ' vs ' + esc(f.awayLeague) + ' 属跨联赛对阵';
+      if (ls.home != null && ls.away != null) {
+        lgTxt += '（当前强度 ' + num(ls.home, 2) + ' : ' + num(ls.away, 2) + '）';
+      }
+      lgTxt += '，进球期望已按强度比 ×' + num(f.leagueRatio, 3) + ' 修正';
+      lgTxt += f.leagueDynamic
+        ? '。强度按 ' + (f.leagueGames || 0) + ' 场跨联赛比赛动态校准，随数据自动更新。'
+        : '。当前用配置中的固定强度。';
+      ps.push(lgTxt);
+    } else if (f.homeLeague) {
+      ps.push('<b>联赛修正：</b>同属' + esc(f.homeLeague) + '，联赛强度自动抵消，预测只由两队实力决定。');
+    }
+
+    if (h.games) {
+      ps.push('<b>交手记录：</b>此前交手 ' + h.games + ' 次，' + esc(f.home) + ' ' + h.homeWins + ' 胜 ' +
+        h.draws + ' 平 ' + h.awayWins + ' 负，场均 ' + num(h.avgHome) + ' : ' + num(h.avgAway) + '。');
+    } else {
+      ps.push('<b>交手记录：</b>数据源里两队还没有交手记录，历史因素暂不参与判断。');
+    }
+
+    const rl = d.reliability;
+    if (rl) {
+      const cls = 'rl' + (rl.level === 'high' ? ' high' : (rl.level === 'low' ? ' low' : ''));
+      ps.push('<b>推理可信度：</b><span class="' + cls + '">' + rl.label + ' · ' + rl.score + ' 分</span>。' +
+        '数据 ' + m.dataMatches + ' 场 / ' + m.dataTeams + ' 队，' + esc(f.home) + ' / ' + esc(f.away) +
+        ' 分别有 ' + rl.teamGames.home + ' / ' + rl.teamGames.away + ' 场历史样本，参考日 ' + m.refDate +
+        '。' + rl.notes.join('。') + '。');
+    } else {
+      ps.push('<b>数据底气：</b>' + m.dataMatches + ' 场 / ' + m.dataTeams + ' 队样本，参考日 ' + m.refDate +
+        (m.dataMatches < 100 ? '；样本偏少，结论波动会大一些' : '；样本充足') +
+        (m.homeAwaySplit ? '，已按主客场拆分估计强度' : '') + '。');
+    }
+
+    return '<div class="sum-body">' + ps.map((p) => '<p class="sum-p">' + p + '</p>').join('') + '</div>';
+  }
+
+  // ---------------------------------------------------------------- 推理因素拆解
+  // 每个因素的乘数用条形表示它对 λ 的贡献（对数尺度：×1 居中，越偏越显著）
+  function factorBar(v) {
+    const x = Math.log(Math.max(Number(v) || 1, 1e-6));
+    return { w: Math.round(Math.min(1, Math.abs(x) / 0.6) * 100), up: x >= 0 };
+  }
+
+  function factorsBlock(d) {
+    const F = d.factors;
+    if (!F || !F.home || !F.away) return '<div class="dim">—</div>';
+    const side = (key, name) => {
+      const s = F[key];
+      const rows = [
+        ['联赛基准', s.base, '本场联赛平均每队的进球水平'],
+        ['进攻实力', s.attack, '该队进攻相对联赛平均的倍数'],
+        ['对手防守', s.oppDefense, '对手防守松动程度（越大越好进）'],
+        ['主场优势', s.homeAdv, key === 'home' ? '主场加成' : '客场无加成'],
+        ['联赛强度', s.league, '跨联赛含金量修正（同联赛为 1）'],
+        ['赛前修正', s.adj, '伤停 / 状态等手动因素'],
+      ];
+      return '<div class="fx-side">' +
+        '<div class="fx-head"><span class="fx-team">' + esc(name) + '</span>' +
+          '<span class="fx-lam">λ <b>' + num(s.lambda) + '</b></span></div>' +
+        rows.map(([k, v, tip]) => {
+          const b = factorBar(v);
+          return '<div class="fx-row" title="' + esc(tip) + '">' +
+            '<span class="fx-k">' + k + '</span>' +
+            '<span class="fx-v">×' + num(v, 2) + '</span>' +
+            '<span class="fx-track"><i class="' + (b.up ? 'up' : 'down') +
+              '" style="width:' + b.w + '%"></i></span>' +
+          '</div>';
+        }).join('') + '</div>';
+    };
+    return '<div class="fx-wrap">' + side('home', d.fixture.home) + side('away', d.fixture.away) + '</div>' +
+      '<p class="fx-note">把上列乘数依次相乘就是预期进球 λ。条越长说明这个因素对本场影响越大' +
+      '（绿 = 放大进球、金 = 压低进球）；赛前修正就是左侧勾选 / 滑块的那些因素。' +
+      '想提高准确率，优先补数据、调「赛前修正」，再考虑改模型参数。</p>';
+  }
+
+  // ---------------------------------------------------------------- 购入建议
+  function adviceRows(d) {
+    const o = d.outcomes;
+    return [['home', '主胜'], ['draw', '平局'], ['away', '客胜']].map((x) => {
+      const raw = parseFloat(state.odds['1x2:' + x[0]]);
+      const p = o[x[0]].p;
+      const has = isFinite(raw) && raw > 1;
+      const ev = has ? p * raw - 1 : null;
+      return { key: x[0], label: x[1], p: p, fair: o[x[0]].fair,
+               odds: has ? raw : null, ev: ev, kel: has ? Math.max(0, ev / (raw - 1)) : 0 };
+    });
+  }
+
+  function adviceHtml(d) {
+    const v = d.verdict, f = d.fixture;
+    const rows = adviceRows(d);
+    const withOdds = rows.filter((r) => r.odds != null);
+    const bets = rows.filter((r) => r.ev != null && r.ev > 0.02).sort((a, b) => b.ev - a.ev);
+
+    let pick;
+    if (!withOdds.length) {
+      pick = '<span class="dim">还没填市场赔率</span>：把「胜平负」表里的赔率填上，这里会自动判断价值和注码。' +
+        '当前公平赔率 主胜 ' + odd(d.outcomes.home.fair) + ' / 平 ' + odd(d.outcomes.draw.fair) +
+        ' / 客胜 ' + odd(d.outcomes.away.fair) + '，市场赔率高于它才有正期望。';
+    } else if (bets.length) {
+      const stake = Math.max(0.2, Math.min(2, (bets[0].kel * 100) / 4));
+      pick = '推荐 <b class="adv-pos">' + bets[0].label + ' @ ' + num(bets[0].odds) + '</b>' +
+        '（EV +' + (bets[0].ev * 100).toFixed(1) + '%）· 1/4 凯利 ≈ <b>' + num(stake, 1) + '%</b> 仓位';
+    } else {
+      pick = '三项期望都不为正，<b>建议观望</b>，等市场赔率变好再进。';
+    }
+
+    const list = rows.map((r) =>
+      '<div class="adv-row' + (r.ev != null && r.ev > 0.02 ? ' is-value' : '') + '">' +
+        '<span class="adv-k">' + r.label + '</span>' +
+        '<span class="adv-p">' + pct(r.p) + '</span>' +
+        '<span class="adv-fair">公平 ' + odd(r.fair) + '</span>' +
+        '<span class="adv-mkt">' + (r.odds != null ? '@' + num(r.odds) : '—') + '</span>' +
+        '<span class="adv-ev ' + (r.ev == null ? 'dim' : (r.ev > 0.02 ? 'pos' : r.ev > 0 ? 'mid' : 'neg')) + '">' +
+          (r.ev == null ? '—' : (r.ev >= 0 ? '+' : '') + (r.ev * 100).toFixed(1) + '%') + '</span>' +
+      '</div>').join('');
+
+    return '<div class="adv-pick">' + pick + '</div>' +
+      '<div class="adv-list">' + list + '</div>' +
+      '<p class="adv-note">竞彩让球：推荐 <b>' + esc(f.home) + ' ' + fmtLine(v.hcapPick.line) +
+        '</b>（让胜 ' + pct(v.hcapPick.pWin) + ' / 让平 ' + pct(v.hcapPick.pDraw) +
+        ' / 让负 ' + pct(v.hcapPick.pLose) + '）。实际让球比推荐线浅，主队方向更有价值；比它深，客队方向更有价值。</p>' +
+      '<p class="adv-note">竞彩总进球：最可能 <b>' + String(v.goalPick.k) + ' 球</b>（' +
+        pct(v.goalPick.p) + '，公平 ' + odd(v.goalPick.fair) + '）；半全场最可能 <b>' +
+        v.halfFullPick.key + '</b>（' + pct(v.halfFullPick.p) + '）。</p>' +
+      '<p class="adv-note dim">EV 为正才有下注价值；仓位按 1/4 凯利，单场别超过总资金 2%。模型不含伤停、轮换等即时信息。</p>';
+  }
+
+  function adviceBlock(d) {
+    return '<div id="adviceBody">' + adviceHtml(d) + '</div>';
+  }
+
+  function renderAdvice() {
+    const box = $('#adviceBody');
+    if (!box || !state.result) return;
+    box.innerHTML = adviceHtml(state.result);
+  }
+
+  // ---------------------------------------------------------------- 赔率 EV
+  function computeEv(key, v) {
+    if (!(v > 1)) return null;
+    if (key.indexOf('1x2:') !== 0) return null;
+    const p = state.prob[key.slice(4)];
+    if (p == null) return null;
+    const ev = p * v - 1;
+    return { ev: ev, kelly: Math.max(0, ev / (v - 1)) };
+  }
+
+  function paintEv(input) {
+    const tr = input.closest('tr');
+    if (!tr) return;
+    const evCell = tr.querySelector('.ev-cell');
+    if (!evCell) return;
+    const kCell = tr.querySelector('.kelly-cell');
+    const raw = parseFloat(input.value);
+    const res = isFinite(raw) ? computeEv(input.dataset.key, raw) : null;
+    if (!res) {
+      evCell.textContent = '—';
+      evCell.className = 'ev-cell dim';
+      evCell.title = '';
+      if (kCell) { kCell.textContent = '—'; kCell.className = 'kelly-cell dim'; }
+      tr.classList.remove('is-value');
+      return;
+    }
+    const good = res.ev > 0.02;
+    evCell.textContent = (res.ev >= 0 ? '+' : '') + (res.ev * 100).toFixed(1) + '%' + (good ? ' ●' : '');
+    evCell.className = 'ev-cell mono ' + (res.ev > 0 ? 'pos' : res.ev < 0 ? 'neg' : 'dim');
+    evCell.title = '每 1 单位注码的期望收益';
+    if (kCell) {
+      kCell.textContent = (res.kelly * 100).toFixed(1) + '%';
+      kCell.className = 'kelly-cell mono ' + (res.kelly > 0 ? 'strong' : 'dim');
+    }
+    tr.classList.toggle('is-value', good);
+  }
+
+  function restoreOdds() {
+    $$('.odds-input').forEach((el) => {
+      const v = state.odds[el.dataset.key];
+      if (v) {
+        el.value = v;
+        paintEv(el);
+      }
+    });
+  }
+
+  // ---------------------------------------------------------------- 联赛
+  function currentTeams() {
+    const set = new Set(state.teams || []);
+    if (state.result && Array.isArray(state.result.teams)) {
+      state.result.teams.forEach((t) => set.add(t));
+    }
+    const ds = state.datasets.find((d) => d.file === state.params.dataFile);
+    if (ds && Array.isArray(ds.teamList)) ds.teamList.forEach((t) => set.add(t));
+    state.matches.forEach((m) => { set.add(m.home); set.add(m.away); });
+    return Array.from(set).sort((a, b) => a.localeCompare(b, 'zh'));
+  }
+
+  async function ensureLeagues(force) {
+    if (state.leagues && !force) return;
+    const d = await api('/api/leagues');
+    const cfg = d.cfg || {};
+    state.leagues = {
+      leagues: Object.assign({}, cfg.leagues),
+      teams: Object.assign({}, cfg.teams),
+    };
+    state.leagueDefaults = d.defaults || {};
+    state.leagueGuess = d.guess || {};
+  }
+
+  function leagueTeamCounts() {
+    const counts = {};
+    currentTeams().forEach((t) => {
+      const lg = state.leagues.teams[t];
+      if (lg) counts[lg] = (counts[lg] || 0) + 1;
+    });
+    return counts;
+  }
+
+  function renderLeagueTeams() {
+    const box = $('#lgTeams');
+    if (!box || !state.leagues) return;
+    const cfg = state.leagues;
+    const teams = currentTeams();
+    const lnames = Object.keys(cfg.leagues).sort((a, b) => cfg.leagues[b] - cfg.leagues[a]);
+    const assigned = teams.filter((t) => cfg.teams[t]).length;
+    const stat = $('#lgStat');
+    if (stat) stat.innerHTML = '已分配 <b>' + assigned + '</b> / ' + teams.length + ' 支';
+    const gBtn = $('#lgGuess');
+    if (gBtn) {
+      const nGuess = teams.filter((t) => !cfg.teams[t] && state.leagueGuess[t]).length;
+      gBtn.disabled = !nGuess;
+      gBtn.textContent = '自动识别未分配球队' + (nGuess ? '（' + nGuess + '）' : '');
+    }
+
+    const q = state.lgQuery.trim().toLowerCase();
+    const f = state.lgFilter;
+    const rows = teams.filter((t) => {
+      const lg = cfg.teams[t] || '';
+      if (f === '_none_' && lg) return false;
+      if (f && f !== '_none_' && lg !== f) return false;
+      if (q && t.toLowerCase().indexOf(q) < 0) return false;
+      return true;
+    }).map((t) => {
+      const cur = cfg.teams[t] || '';
+      const opts = '<option value="">未分配</option>' + lnames.map((n) =>
+        '<option value="' + esc(n) + '"' + (n === cur ? ' selected' : '') + '>' + esc(n) + '</option>').join('');
+      return '<div class="lg-team-row">' +
+        '<span class="lg-team-name" title="' + esc(t) + '">' + esc(t) + '</span>' +
+        '<select class="lg-team-sel" data-team="' + esc(t) + '">' + opts + '</select>' +
+      '</div>';
+    }).join('');
+    box.innerHTML = rows || '<div class="lg-empty">没有匹配的球队</div>';
+  }
+
+  async function renderLeagues() {
+    const view = $('#view-leagues');
+    if (!view) return;
+    if (!state.leagues) {
+      view.innerHTML = '<div class="skeleton" style="height:220px"></div>';
+      try {
+        await ensureLeagues();
+      } catch (e) {
+        view.innerHTML = '<div class="error-box">联赛配置加载失败：' + esc(e.message) + '</div>';
+        return;
+      }
+    }
+    const cfg = state.leagues;
+    const teams = currentTeams();
+    const lnames = Object.keys(cfg.leagues).sort((a, b) => cfg.leagues[b] - cfg.leagues[a]);
+    const counts = leagueTeamCounts();
+    const guessable = teams.filter((t) => !cfg.teams[t] && state.leagueGuess[t]).length;
+
+    const lgRows = lnames.map((n) =>
+      '<div class="lg-row">' +
+        '<span class="lg-name">' + esc(n) + '</span>' +
+        '<span class="lg-str"><input type="number" class="lg-input" data-lg="' + esc(n) + '" ' +
+          'min="0.2" max="2" step="0.01" value="' + Number(cfg.leagues[n]).toFixed(2) + '"></span>' +
+        '<span class="lg-cnt">' + (counts[n] || 0) + ' 队</span>' +
+        '<button class="lg-del" data-lgdel="' + esc(n) + '" type="button" title="删除「' + esc(n) + '」（其下球队变为未分配）">×</button>' +
+      '</div>').join('');
+
+    const filterOpts = '<option value="">全部联赛</option>' +
+      '<option value="_none_"' + (state.lgFilter === '_none_' ? ' selected' : '') + '>未分配</option>' +
+      lnames.map((n) => '<option value="' + esc(n) + '"' + (state.lgFilter === n ? ' selected' : '') + '>' +
+        esc(n) + '</option>').join('');
+
+    view.innerHTML =
+      '<section class="card span-12">' +
+        '<div class="card-head">' +
+          '<div class="card-title"><i></i>联赛含金量</div>' +
+          '<span class="card-note">以英超 = 1.00 为基准 · 只影响跨联赛对阵（同联赛对阵自动抵消）</span>' +
+        '</div>' +
+        '<div class="lg-table">' +
+          '<div class="lg-row head"><span>联赛</span><span>强度</span><span>球队</span><span></span></div>' +
+          (lgRows || '<div class="lg-empty">还没有联赛，点下面「新建联赛」或「自动识别」</div>') +
+        '</div>' +
+        '<div class="lg-actions">' +
+          '<button class="lg-btn" id="lgAdd" type="button">＋ 新建联赛</button>' +
+          '<button class="lg-btn" id="lgGuess" type="button"' + (guessable ? '' : ' disabled') + '>' +
+            '自动识别未分配球队' + (guessable ? '（' + guessable + '）' : '') + '</button>' +
+          '<button class="lg-btn" id="lgFit" type="button" ' +
+            'title="用当前数据里的跨联赛比赛（欧冠/欧联/杯赛等）校准强度：以现实强度为锚，最多上下浮动 10%，填入表格后确认保存">' +
+            '按数据校准</button>' +
+          '<button class="lg-btn primary" id="lgSave" type="button">保存联赛配置</button>' +
+        '</div>' +
+        '<label class="lg-auto" title="每次分析都自动用跨联赛比赛校准强度，随数据变化重算；不会改写下面保存的数值">' +
+          '<input type="checkbox" id="lgAuto"' + (state.leagueAuto ? ' checked' : '') + '>' +
+          '<span>分析时按数据动态校准</span>' +
+          '<em>强度随数据自动更新，不改写你保存的数值</em>' +
+        '</label>' +
+        '<p class="card-note" style="margin:10px 0 0">强度是相对的（0.20 ~ 2.00）：' +
+          '英超 1.00、荷甲 0.87 时，英超球队对荷甲球队的进球期望放大 1.15 倍；' +
+          '同一联赛内部对阵不受影响。默认值参考现实欧战水平。' +
+          '开启「分析时按数据动态校准」后，每次分析都用跨联赛对阵自动更新强度' +
+          '（以现实值为锚、最多 ±10%，随数据变化重算）；' +
+          '也可以点「按数据校准」把结果填进表格，确认后保存为固定值。</p>' +
+        (state.leagueFitNote
+          ? '<p class="card-note" style="margin:6px 0 0;color:var(--gold)">' + esc(state.leagueFitNote) + '</p>'
+          : ''),
+      '</section>' +
+      '<section class="card span-12">' +
+        '<div class="card-head">' +
+          '<div class="card-title"><i></i>球队分配</div>' +
+          '<span class="card-note" id="lgStat">—</span>' +
+        '</div>' +
+        '<div class="lg-tools">' +
+          '<input class="lg-search" id="lgSearch" type="text" placeholder="搜索球队" autocomplete="off" spellcheck="false" value="' + esc(state.lgQuery) + '">' +
+          '<select class="lg-filter" id="lgFilter">' + filterOpts + '</select>' +
+        '</div>' +
+        '<div class="lg-teams" id="lgTeams"></div>' +
+      '</section>';
+    renderLeagueTeams();
+  }
+
+  function autoAssignLeagues() {
+    if (!state.leagues) return;
+    const cfg = state.leagues;
+    let n = 0;
+    currentTeams().forEach((t) => {
+      if (cfg.teams[t]) return;
+      const g = state.leagueGuess[t];
+      if (!g) return;
+      if (!cfg.leagues[g]) cfg.leagues[g] = state.leagueDefaults[g] || 0.8;
+      cfg.teams[t] = g;
+      n += 1;
+    });
+    if (!n) { toast('没有可自动识别的球队（已全部分配或不在内置词典里）', true); return; }
+    renderLeagues();
+    toast('已识别 ' + n + ' 支球队，确认后点「保存联赛配置」');
+  }
+
+  function addLeague() {
+    if (!state.leagues) return;
+    const name = (window.prompt('新联赛名称（如：荷甲、德乙）') || '').trim().slice(0, 20);
+    if (!name) return;
+    if (state.leagues.leagues[name] != null) { toast('「' + name + '」已经存在', true); return; }
+    state.leagues.leagues[name] = state.leagueDefaults[name] != null ? state.leagueDefaults[name] : 0.8;
+    renderLeagues();
+  }
+
+  function removeLeague(name) {
+    if (!state.leagues || !name) return;
+    const cnt = leagueTeamCounts()[name] || 0;
+    if (!window.confirm('删除联赛「' + name + '」？' +
+        (cnt ? '\n其下 ' + cnt + ' 支球队会变为未分配（比赛数据不受影响）。' : ''))) return;
+    delete state.leagues.leagues[name];
+    Object.keys(state.leagues.teams).forEach((t) => {
+      if (state.leagues.teams[t] === name) delete state.leagues.teams[t];
+    });
+    renderLeagues();
+  }
+
+  async function saveLeagues() {
+    if (!state.leagues) return;
+    const btn = $('#lgSave');
+    if (btn && btn.disabled) return;
+    if (btn) { btn.disabled = true; btn.textContent = '保存中…'; }
+    try {
+      const r = await api('/api/leagues/save', {
+        leagues: state.leagues.leagues,
+        teams: state.leagues.teams,
+      });
+      state.leagues = { leagues: r.leagues || {}, teams: r.teams || {} };
+      toast('联赛配置已保存，模型已按新强度重算');
+      runAnalysis();
+      renderLeagues();
+    } catch (e) {
+      toast('保存失败：' + e.message, true);
+      if (btn) { btn.disabled = false; btn.textContent = '保存联赛配置'; }
+    }
+  }
+
+  async function fitLeagues() {
+    if (!state.leagues) return;
+    const btn = $('#lgFit');
+    if (btn && btn.disabled) return;
+    if (btn) { btn.disabled = true; btn.textContent = '校准中…'; }
+    try {
+      const r = await api('/api/leagues/fit', {
+        dataFile: state.params.dataFile,
+        halfLife: state.params.halfLife,
+        ridge: state.params.ridge,
+        leagues: state.leagues.leagues,
+        teams: state.leagues.teams,
+        matches: state.params.dataFile === MANUAL_KEY ? state.matches : undefined,
+      });
+      (r.report || []).forEach((x) => {
+        if (state.leagues.leagues[x.name] != null) state.leagues.leagues[x.name] = x.strength;
+      });
+      state.leagueFitNote = '上次校准：按 ' + r.games + ' 场跨联赛比赛 · ' +
+        (r.report || []).map((x) => x.name + ' ' + x.games + ' 场').join(' / ') +
+        ' · 确认后点「保存联赛配置」生效';
+      renderLeagues();
+      toast('已按 ' + r.games + ' 场跨联赛比赛校准 ' + r.leagues + ' 个联赛强度');
+    } catch (e) {
+      toast('校准失败：' + e.message, true);
+      if (btn) { btn.disabled = false; btn.textContent = '按数据校准'; }
+    }
+  }
+
+  // ---------------------------------------------------------------- 实力榜
+  // 主客场差异：主/客各乘多少（进攻越大越好，失球越小越好）
+  function splitText(r) {
+    const ha = r.splitAttack || 1, hd = r.splitDefense || 1;
+    return '主场：进攻 ×' + ha.toFixed(2) + '、失球 ×' + hd.toFixed(2) +
+      '\n客场：进攻 ×' + (1 / ha).toFixed(2) + '、失球 ×' + (1 / hd).toFixed(2);
+  }
+
+  function splitTag(r) {
+    if (r.splitAttack == null && r.splitDefense == null) return '';
+    const v = Math.log(r.splitAttack || 1) + Math.log(r.splitDefense || 1);
+    if (Math.abs(v) < 0.08) return '';
+    return '<span class="tag-split">' + (v > 0 ? '主强' : '客强') + '</span>';
+  }
+
+  // 实力榜可排序列；desc=true 表示数值越大越靠前
+  const RANK_COLS = [
+    { key: 'games', label: '场次', cls: 'num games', desc: true },
+    { key: 'attack', label: '进攻', cls: 'num', desc: true },
+    { key: 'defense', label: '防守', cls: 'num', desc: false },
+    { key: 'overall', label: '综合', cls: 'num', desc: true },
+    { key: 'crossOverall', label: '跨联综合', cls: 'num cross', desc: true },
+    { key: 'refOverall', label: '参考综合', cls: 'num ref', desc: true },
+  ];
+
+  function rankValue(r, key) {
+    const v = key === 'games' ? r.games : r[key];
+    return v == null || !isFinite(v) ? null : Number(v);
+  }
+
+  function rankSorted(rank) {
+    const s = state.rankSort;
+    return (rank || []).slice().sort((a, b) => {
+      const va = rankValue(a, s.key);
+      const vb = rankValue(b, s.key);
+      if (va == null && vb == null) return 0;
+      if (va == null) return 1;
+      if (vb == null) return -1;
+      const d = s.desc ? vb - va : va - vb;
+      return d || (b.overall - a.overall);
+    });
+  }
+
+  function rankMatches(list) {
+    if (state.rankLeague) list = list.filter((r) => r.league === state.rankLeague);
+    const q = state.rankQuery.trim();
+    if (!q) return list.map((r) => ({ r: r, sc: 0 }));
+    const hits = [];
+    list.forEach((r) => {
+      const sc = matchScore(r.team, q);
+      if (sc > 0) hits.push({ r: r, sc: sc });
+    });
+    hits.sort((a, b) => b.sc - a.sc);      // 匹配度高的在前，同分保持当前排序
+    return hits;
+  }
+
+  function rankRowHtml(r, i, withSplit, max) {
+    const q = state.rankQuery.trim();
+    return '<div class="rank-row clickable' + (i === 0 ? ' top1' : '') +
+      '" data-team="' + esc(r.team) + '" title="点击查看 ' + esc(r.team) + ' 的详细数据">' +
+      '<span class="no">' + String(i + 1).padStart(2, '0') + '</span>' +
+      '<span class="tm"' + (withSplit ? ' title="' + splitText(r) + '"' : '') + '>' +
+        (q ? markMatch(r.team, q) : tbadge(r.team, 'xs') + esc(r.team)) +
+        (r.league ? '<span class="tag-league">' + esc(r.league) + '</span>' : '') +
+        (withSplit ? splitTag(r) : '') +
+        '<i style="width:' + Math.max(4, (r.overall / max) * 70).toFixed(0) + 'px"></i></span>' +
+      '<span class="num games">' + r.games + '</span>' +
+      '<span class="num">' + num(r.attack) + '</span>' +
+      '<span class="num">' + num(r.defense) + '</span>' +
+      '<span class="num" style="color:var(--green-2)">' + num(r.overall) + '</span>' +
+      '<span class="num cross' + (r.crossOverall != null ? '' : ' miss-lg') + '" title="' + (r.crossOverall != null
+        ? '综合 ' + num(r.overall) + ' × ' + esc(r.league || '') + '强度 ×' + num(r.strength, 3) + '（跨联赛对比口径）'
+        : '未分配联赛，无跨联赛折算；在球队卡里分配联赛后自动生效') + '">' +
+        (r.crossOverall != null ? num(r.crossOverall) : '—') + '</span>' +
+      '<span class="num ref" title="参考综合 = 综合 ' + num(r.overall) +
+        ' × 赛程含金量 ' + num(r.sos, 2) + ' × 样本可信度 ' + num(r.trust, 2) +
+        '（含金量 = 对手联赛强度均值，未分配联赛对手按 0.45 计；可信度 = 场次 ÷ (场次 + 6)。' +
+        '对低级别对手刷出的高指数与场次很少的小样本都会在这个口径下被压低）">' +
+        num(r.refOverall) + '</span>' +
+    '</div>';
+  }
+
+  function renderRankRows() {
+    const box = $('#rankList');
+    if (!box || !state.result) return;
+    const all = state.result.rank || [];
+    const meta = state.result.meta;
+    const withSplit = !!(meta && meta.homeAwaySplit);
+    const max = all.reduce((m, r) => Math.max(m, r.overall || 0), 1);
+    const list = rankSorted(all);
+    // 全局序号：搜索过滤后行号仍是真实名次（优先用后端权威 rankNo），而不是从 01 重新编号
+    const noOf = {};
+    list.forEach((r, i) => { noOf[r.team] = r.rankNo || i + 1; });
+    const hits = rankMatches(list);
+    const q = state.rankQuery.trim();
+    box.innerHTML = hits.length
+      ? hits.map((h) => rankRowHtml(h.r, (noOf[h.r.team] || 1) - 1, withSplit, max)).join('')
+      : '<div class="rank-empty">没有找到「' + esc(q) + '」' +
+        '<button class="rank-clear" type="button" data-clear="1">清除搜索</button></div>';
+    const status = $('#rankStatus');
+    if (status) {
+      const lg = state.rankLeague ? esc(state.rankLeague) + ' · ' : '';
+      status.innerHTML = q
+        ? lg + '匹配 <b>' + hits.length + '</b> / ' + list.length + ' 支'
+        : lg + '共 ' + list.length + ' 支 · 点球队看详情';
+    }
+  }
+
+  function renderRank(rank, meta) {
+    const withSplit = !!(meta && meta.homeAwaySplit);
+    const s = state.rankSort;
+    const cur = RANK_COLS.find((c) => c.key === s.key) || RANK_COLS[RANK_COLS.length - 1];
+    const leagues = Array.from(new Set((rank || []).map((r) => r.league).filter(Boolean)))
+      .sort((a, b) => a.localeCompare(b, 'zh'));
+    if (state.rankLeague && leagues.indexOf(state.rankLeague) < 0) state.rankLeague = '';
+    const leagueSel = leagues.length
+      ? '<select class="rank-lg" id="rankLeague" title="按联赛筛选">' +
+          '<option value="">全部联赛</option>' +
+          leagues.map((n) => '<option value="' + esc(n) + '"' +
+            (n === state.rankLeague ? ' selected' : '') + '>' + esc(n) + '</option>').join('') +
+        '</select>'
+      : '';
+    const head = RANK_COLS.map((c) => {
+      const on = c.key === s.key;
+      return '<button class="' + c.cls + ' sort-h' + (on ? ' is-on' : '') +
+        '" data-sort="' + c.key + '" title="按' + c.label + '排序">' + c.label +
+        (on ? '<i class="arrow">' + (s.desc ? '↓' : '↑') + '</i>' : '') + '</button>';
+    }).join('');
+
+    const tip = s.key === 'defense'
+      ? '<p class="card-note" style="margin:12px 0 0">防守指数 = 失球 ÷ 联赛平均，小于 1 表示比平均更难丢球，从小到大就是防守最好 → 最差。</p>'
+      : s.key === 'crossOverall'
+        ? '<p class="card-note" style="margin:12px 0 0">跨联综合 = 综合 × 该队所在联赛的强度（英超 = 1.00 基准；开启动态校准时用校准后的值）。用于跨联赛对比；「—」表示未分配联赛，不参与这个口径的排序。</p>'
+        : s.key === 'refOverall'
+          ? '<p class="card-note" style="margin:12px 0 0">参考综合 = 综合 × 赛程含金量 × 样本可信度，默认排序用它。含金量 = 对手联赛强度均值（未分配联赛的草根/地区联赛对手按 0.45 计）；可信度 = 场次 ÷ (场次 + 6)。杯赛里对低级别队刷出的大胜、以及只有一两场比赛的小样本，都不会再把球队顶到前面。</p>'
+          : '';
+
+    $('#view-rank').innerHTML =
+      '<section class="card span-12">' +
+        '<div class="card-head">' +
+          '<div class="card-title"><i></i>模型实力榜</div>' +
+          '<span class="card-note">按 <b style="color:var(--text)">' + cur.label + '</b> ' +
+            (s.desc ? '从高到低' : '从低到高') + ' · 点表头切换 · 点球队打开球队卡（可改名 / 分配联赛）' +
+            (withSplit ? ' · 悬停队名看主客场差异' : '') + '</span>' +
+        '</div>' +
+        '<div class="rank-tools">' +
+          '<label class="rank-search">' +
+            '<svg viewBox="0 0 16 16" aria-hidden="true">' +
+              '<circle cx="6.8" cy="6.8" r="4.3"></circle>' +
+              '<path d="M10.1 10.1 14 14"></path></svg>' +
+            '<input id="rankSearch" type="text" placeholder="搜索球队，回车打开详情" ' +
+              'autocomplete="off" spellcheck="false" value="' + esc(state.rankQuery) + '">' +
+          '</label>' +
+          leagueSel +
+          '<span class="rank-status" id="rankStatus"></span>' +
+        '</div>' +
+        '<div class="rank-row head">' +
+          '<span>#</span><span>球队</span>' + head +
+        '</div>' +
+        '<div class="rank-list" id="rankList"></div>' +
+        tip +
+      '</section>';
+    renderRankRows();
+  }
+
+  // ---------------------------------------------------------------- 联赛排名
+  // 按真实比分统计的积分榜；与「实力榜」不同：那个是模型指数推测的强弱
+  function standingsForm(form) {
+    if (!form || !form.length) return '<span class="dim">—</span>';
+    return form.map((g) =>
+      '<span class="rf-chip ' + g.res + '" title="' + esc(g.date) + ' · ' + g.venue +
+        '场对阵 ' + esc(g.opp) + ' · ' + esc(g.score) + '">' +
+        { W: '胜', D: '平', L: '负' }[g.res] + '</span>').join('');
+  }
+
+  function standingsRowHtml(r) {
+    const medal = r.rank <= 3 ? ' st-' + r.rank : '';
+    const cross = r.cross
+      ? '<span class="st-cross" title="跨联赛对阵（欧冠/欧联/杯赛等）' + r.cross +
+        ' 场：不计入联赛积分，但多线作战会带来体能负担">欧战 ' + r.cross + '</span>'
+      : '';
+    return '<tr>' +
+      '<td class="mono st-rank' + medal + '">' + r.rank + '</td>' +
+      '<td class="strong">' + tbadge(r.team, 'xs') +
+        '<span class="team-link" data-open-team="' + esc(r.team) +
+        '" title="点击查看 ' + esc(r.team) + ' 的球队卡">' + esc(r.team) + '</span>' + cross + '</td>' +
+      '<td class="mono">' + r.played + '</td>' +
+      '<td class="mono">' + r.w + '</td>' +
+      '<td class="mono">' + r.d + '</td>' +
+      '<td class="mono">' + r.l + '</td>' +
+      '<td class="mono">' + r.gf + '</td>' +
+      '<td class="mono">' + r.ga + '</td>' +
+      '<td class="mono ' + (r.gd > 0 ? 'pos' : r.gd < 0 ? 'neg' : 'dim') + '">' +
+        (r.gd > 0 ? '+' : '') + r.gd + '</td>' +
+      '<td class="mono st-pts">' + r.pts + '</td>' +
+      '<td class="mono dim">' + num(r.ppg, 2) + '</td>' +
+      '<td class="mono dim" title="截至数据最新日期的近 30 天全部比赛（含欧战/杯赛），反映赛程密度">' +
+        (r.last30 != null ? r.last30 : '—') + '</td>' +
+      '<td class="st-form">' + standingsForm(r.form) + '</td>' +
+    '</tr>';
+  }
+
+  function renderStandingsView() {
+    const box = $('#view-standings');
+    const r = state.standings;
+    if (!box || !r) return;
+    const tables = r.tables || [];
+    if (!tables.length) {
+      box.innerHTML = card('联赛积分榜', '按真实比分统计',
+        '<div class="empty"><span class="big">▤</span><div>还没有可统计的联赛</div>' +
+        '<div style="font-size:12px;max-width:520px;line-height:1.9">积分榜只统计「两队同属一个联赛」的比赛。' +
+        '到「联赛」标签页给球队分配联赛（可用「按词典推荐」自动归位），回来后这里会自动生成。</div></div>');
+      return;
+    }
+    if (!tables.some((t) => t.league === state.standingsLeague)) {
+      state.standingsLeague = tables[0].league;
+    }
+    const cur = tables.find((t) => t.league === state.standingsLeague) || tables[0];
+    const sel = '<select class="rank-lg" id="stLeague" title="选择联赛">' +
+      tables.map((t) => '<option value="' + esc(t.league) + '"' +
+        (t.league === cur.league ? ' selected' : '') + '>' + esc(t.league) + '</option>').join('') +
+      '</select>';
+    const pills = '<span class="pill">' + cur.teams.length + ' 队 · ' + cur.games + ' 场</span>' +
+      '<span class="pill">场均 <b>' + num(cur.games ? cur.goals / cur.games : 0, 2) + '</b> 球</span>' +
+      (cur.strength != null
+        ? '<span class="pill gold" title="联赛含金量（英超 = 1.00 基准），用于跨联赛对阵的强度折算">含金量 ' +
+          num(cur.strength, 2) + '</span>'
+        : '');
+    const sortKey = state.stSort === 'ppg' ? 'ppg' : 'pts';
+    const sortBtns = '<span class="st-sorts">' +
+      [['pts', '按积分'], ['ppg', '按场均']].map((x) =>
+        '<button class="st-sort' + (sortKey === x[0] ? ' is-on' : '') +
+        '" type="button" data-st-sort="' + x[0] + '" title="' +
+        (x[0] === 'pts' ? '标准积分排序（积分 → 净胜球 → 进球）'
+          : '按场均积分排：场次不齐时更公平') + '">' + x[1] + '</button>').join('') +
+      '</span>';
+    const rows = cur.teams.slice().sort((a, b) => (sortKey === 'ppg'
+      ? (b.ppg - a.ppg || b.pts - a.pts || b.gd - a.gd)
+      : (b.pts - a.pts || b.gd - a.gd || b.gf - a.gf)));
+    const note = '只统计同一联赛内部的比赛；跨联赛对阵（欧战 / 杯赛 / 友谊等）' +
+      (r.excluded ? '<b>' + r.excluded + '</b> 场未计入积分' : '未计入积分') +
+      '。每队的「欧战 N」标签 = 跨赛场次（多线作战负担，不计积分）；「近 30 天」= 截至 ' +
+      esc(cur.refDate || '数据末') + ' 的全部比赛数（含欧战）。场次不齐时点「按场均」排序更公平' +
+      (r.unassignedTeams ? '；另有 <b>' + r.unassignedTeams + '</b> 支未分配联赛的球队不在榜上' : '') +
+      '。点队名可打开球队卡。';
+    box.innerHTML =
+      '<section class="card span-12">' +
+        '<div class="card-head">' +
+          '<div class="card-title"><i></i>' + esc(cur.league) + ' 积分榜</div>' +
+          '<span class="card-note">按真实比分统计 · 数据 ' + r.total + ' 场</span>' +
+        '</div>' +
+        '<div class="rank-tools">' + sel + pills + sortBtns +
+          '<span class="rank-status">共 ' + tables.length + ' 个联赛</span>' +
+          '<button class="rf-btn st-refresh" type="button" data-act="st-refresh">刷新</button>' +
+        '</div>' +
+        '<div class="table-wrap st-wrap"><table class="data st-table">' +
+          '<thead><tr>' +
+            '<th title="联赛积分排名（标准口径：积分→净胜球→进球），不随排序按钮变化">#</th>' +
+            '<th>球队</th><th>场次</th><th>胜</th><th>平</th><th>负</th>' +
+            '<th>进球</th><th>失球</th><th>净胜</th><th>积分</th><th>场均</th>' +
+            '<th>近30天</th><th>近 5 场</th>' +
+          '</tr></thead>' +
+          '<tbody>' + rows.map(standingsRowHtml).join('') + '</tbody>' +
+        '</table></div>' +
+        '<p class="card-note" style="margin:12px 0 0">' + note + '</p>' +
+      '</section>';
+  }
+
+  async function renderStandings() {
+    const box = $('#view-standings');
+    if (!box) return;
+    box.innerHTML = '<div class="empty"><span class="big">◌</span><div>正在按真实比分统计各联赛积分榜…</div></div>';
+    try {
+      const r = await api('/api/standings', payload());
+      state.standings = r;
+      renderStandingsView();
+    } catch (e) {
+      box.innerHTML = '<div class="error-box">积分榜统计失败：' + esc(e.message) + '</div>';
+    }
+  }
+
+  // ---------------------------------------------------------------- 首页
+  const PL_STATS = [['goals', '进球'], ['goal_assist', '助攻'], ['rating', '场均评分']];
+
+  function homeHeroCard() {
+    const m = state.result && state.result.meta;
+    const pills = m
+      ? '<span class="pill green">● 模型就绪</span>' +
+        '<span class="pill">样本 <b>' + m.nMatches + '</b> 场 · <b>' + m.nTeams + '</b> 队</span>'
+      : '<span class="pill">正在连接后端…</span>';
+    return '<section class="card home-hero span-12">' +
+      '<div class="hh-top">' +
+        '<div class="hh-title-wrap">' +
+          '<div class="hh-title">搜索球队对阵</div>' +
+          '<div class="hh-sub">选好主客队直接出结果 · 胜平负 / 让球 / 总进球 / 半全场 / 比分矩阵</div>' +
+        '</div>' +
+        '<div class="hh-pills">' + pills + '</div>' +
+      '</div>' +
+      '<div class="hh-form">' +
+        '<div class="hh-pick"><span class="hh-lab">主队</span>' +
+          '<input class="text-input hh-input" id="hhHome" list="teamOptions" autocomplete="off" ' +
+            'spellcheck="false" placeholder="搜球队，如 曼城"></div>' +
+        '<button class="swap-btn hh-swap" id="hhSwap" type="button" title="交换主客">⇄</button>' +
+        '<div class="hh-pick"><span class="hh-lab">客队</span>' +
+          '<input class="text-input hh-input" id="hhAway" list="teamOptions" autocomplete="off" ' +
+            'spellcheck="false" placeholder="搜球队，如 阿森纳"></div>' +
+        '<button class="hh-go" id="hhGo" type="button">开始分析 →</button>' +
+      '</div>' +
+      '<div class="hh-quick" id="hhQuick"></div>' +
+    '</section>';
+  }
+
+  // 首页「结论速览」：当前对阵的最佳玩法一屏看全，复制后可直接分享
+  function quickPicksCard() {
+    const d = state.result;
+    if (!d || !d.verdict || !d.outcomes) return '';
+    const v = d.verdict;
+    const o = d.outcomes;
+    const f = d.fixture;
+    const ocMap = { home: ['主胜', o.home], draw: ['平局', o.draw], away: ['客胜', o.away] };
+    const oc = ocMap[v.lean.key] || ocMap.home;
+    const hp = v.hcapPick;
+    const hc = [['让胜', hp.pWin], ['让平', hp.pDraw], ['让负', hp.pLose]]
+      .sort((a, b) => b[1] - a[1])[0];
+    const top3 = (d.scores || []).slice(0, 3).map((s) => s.score).join(' / ');
+    const rel = d.reliability || {};
+    const item = (k, val, sub) => '<div class="qp-item"><span class="qp-k">' + k + '</span>' +
+      '<span class="qp-v">' + val + '</span>' +
+      (sub ? '<span class="qp-sub">' + sub + '</span>' : '') + '</div>';
+    const bp = d.btts && d.btts.p != null ? d.btts.p : null;
+    return card('结论速览', '当前对阵 · 复制后可直接发微信',
+      '<div class="qp-wrap">' +
+        '<div class="qp-top"><b>' + tbadge(f.home, 'xs') + esc(f.home) + '</b><i>vs</i><b>' +
+          tbadge(f.away, 'xs') + esc(f.away) + '</b>' +
+          '<span class="pill ' + (rel.level === 'high' ? 'green' : '') + '">可靠度 ' +
+            esc(rel.label || '—') + (rel.score != null ? ' · ' + rel.score : '') + '</span></div>' +
+        '<div class="qp-items">' +
+          item('胜平负', esc(oc[0]) + ' ' + pct(oc[1].p),
+            oc[1].fair != null ? '公平赔率 ' + num(oc[1].fair) : '') +
+          item('让球', esc(f.home) + ' ' + fmtLine(hp.line) + ' ' + hc[0], pct(hc[1])) +
+          item('比分', esc(v.topScore), 'Top3：' + esc(top3)) +
+          item('总进球', esc(v.goalPick.k) + ' 球', pct(v.goalPick.p)) +
+          item('半全场', esc(v.halfFullPick.key), pct(v.halfFullPick.p)) +
+          (bp == null ? '' : item('双方均进球', bp >= 0.5 ? '是' : '否',
+            pct(bp >= 0.5 ? bp : 1 - bp))) +
+        '</div>' +
+        '<div class="qp-act">' +
+          '<button class="rf-btn" type="button" data-act="qp-copy">复制速览</button>' +
+          '<button class="rf-btn" type="button" data-act="qp-goto">看详细分析 →</button>' +
+        '</div>' +
+      '</div>');
+  }
+
+  function fallbackCopy(txt, done) {
+    const ta = document.createElement('textarea');
+    ta.value = txt;
+    ta.style.cssText = 'position:fixed;opacity:0';
+    document.body.appendChild(ta);
+    ta.select();
+    try { document.execCommand('copy'); done(); } catch (e) { toast('复制失败，请手动复制', true); }
+    document.body.removeChild(ta);
+  }
+
+  function copyQuickPicks() {
+    const d = state.result;
+    if (!d || !d.verdict || !d.outcomes) { toast('先运行一次分析', true); return; }
+    const v = d.verdict;
+    const o = d.outcomes;
+    const f = d.fixture;
+    const ocMap = { home: ['主胜', o.home], draw: ['平局', o.draw], away: ['客胜', o.away] };
+    const oc = ocMap[v.lean.key] || ocMap.home;
+    const hp = v.hcapPick;
+    const hc = [['让胜', hp.pWin], ['让平', hp.pDraw], ['让负', hp.pLose]]
+      .sort((a, b) => b[1] - a[1])[0];
+    const top3 = (d.scores || []).slice(0, 3)
+      .map((s) => s.score + '（' + pct(s.p) + '）').join(' / ');
+    const rel = d.reliability || {};
+    const bp = d.btts && d.btts.p != null ? d.btts.p : null;
+    const txt = [
+      '【' + f.home + ' vs ' + f.away + '】模型速览',
+      '胜平负：' + oc[0] + ' ' + pct(oc[1].p) + '（公平 ' + num(oc[1].fair) + '）',
+      '让球：' + f.home + ' ' + fmtLine(hp.line) + ' ' + hc[0] + ' ' + pct(hc[1]),
+      '比分：' + v.topScore + '｜Top3 ' + top3,
+      '总进球：' + v.goalPick.k + ' 球（' + pct(v.goalPick.p) + '）',
+      '半全场：' + v.halfFullPick.key + '（' + pct(v.halfFullPick.p) + '）',
+      bp == null ? '' : '双方均进球：' + (bp >= 0.5 ? '是 ' : '否 ') + pct(bp >= 0.5 ? bp : 1 - bp),
+      '可靠度：' + (rel.label || '—') + (rel.score != null ? '（' + rel.score + '）' : '') +
+        ' · Dixon-Coles 模型，仅供参考',
+    ].filter(Boolean).join('\n');
+    const done = () => toast('已复制，可直接粘贴到微信');
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(txt).then(done, () => fallbackCopy(txt, done));
+    } else {
+      fallbackCopy(txt, done);
+    }
+  }
+
+  function fxRowHtml(m) {
+    const can = (state.teams || []).indexOf(m.home) >= 0 &&
+      (state.teams || []).indexOf(m.away) >= 0;
+    const score = String(m.score || '').trim();
+    const editing = state.fxEdit && state.fxEdit === m.id;
+    let scoreHtml;
+    if (editing) {
+      const parts = score ? score.split('-') : ['', ''];
+      scoreHtml = '<span class="fx-score is-edit">' +
+        '<input class="fx-sc-in" type="number" min="0" max="30" id="fxScH" ' +
+          'value="' + esc(parts[0] || '') + '" placeholder="' + esc(m.home) + '">' +
+        '<i>:</i>' +
+        '<input class="fx-sc-in" type="number" min="0" max="30" id="fxScA" ' +
+          'value="' + esc(parts[1] || '') + '" placeholder="' + esc(m.away) + '">' +
+        '<button class="fx-sc-save" type="button" data-act="fx-score-save" data-id="' +
+          esc(m.id || '') + '">保存</button>' +
+      '</span>';
+    } else if (score) {
+      scoreHtml = '<button class="fx-sc-chip is-done" type="button" data-act="fx-score-edit" ' +
+        'data-id="' + esc(m.id || '') + '" title="已录入赛果，点击修改">' +
+        esc(score.replace('-', ' : ')) + '</button>';
+    } else {
+      scoreHtml = '<button class="fx-sc-chip" type="button" data-act="fx-score-edit" ' +
+        'data-id="' + esc(m.id || '') + '" title="赛后在这里录比分，自动记进数据库">录比分</button>';
+    }
+    return '<div class="fx-row' + (score ? ' is-done' : '') + '">' +
+      '<div class="fx-when"><b>' + esc(m.time || '待定') + '</b>' +
+        '<span>' + esc(m.league || '—') + '</span></div>' +
+      '<div class="fx-teams"><b>' + tbadge(m.home, 'xs') + esc(m.home) + '</b><i>vs</i><b>' +
+        tbadge(m.away, 'xs') + esc(m.away) + '</b>' +
+        (m.note ? '<em>' + esc(m.note) + '</em>' : '') + '</div>' +
+      scoreHtml +
+      '<button class="fx-go' + (can ? '' : ' is-off') + '" type="button" data-act="fx-analyze"' +
+        ' data-h="' + esc(m.home) + '" data-a="' + esc(m.away) + '"' +
+        (can ? '' : ' disabled') + ' title="' +
+        (can ? '用模型分析这场' : '数据库里没有这两支球队') + '">分析</button>' +
+      '<button class="fx-del" type="button" data-act="fx-del" data-id="' + esc(m.id || '') +
+        '" title="删除这场对阵">×</button>' +
+    '</div>';
+  }
+
+  function paintHomeFx() {
+    const box = $('#homeFxBox');
+    if (!box) return;
+    const d = state.homeFx;
+    if (!d) {
+      box.innerHTML = state.homeFxPhase === 'loading'
+        ? '<div class="home-load"><span class="spinner"></span>正在读取对阵表…</div>'
+        : '<div class="home-load err">' + esc(state.homeFxError || '对阵表读取失败') +
+          ' <button class="rf-btn" type="button" data-act="fx-refetch">重试</button></div>';
+      return;
+    }
+    const days = d.days || [];
+    const total = days.reduce((n, x) => n + (x.matches || []).length, 0);
+    if (!total) {
+      box.innerHTML = '<div class="home-load">还没有录入对阵 —— 在下面「录入对阵」里填好主客队保存，' +
+        '就会按日期出现在这里。</div>';
+      return;
+    }
+    const toolbar = '<div class="fx-toolbar">' +
+      '<span class="pill">共 <b>' + total + '</b> 场</span>' +
+      '<span class="pill">全部手动录入</span>' +
+    '</div>';
+    const body = days.map((day) => {
+      const rows = (day.matches || []).map(fxRowHtml).join('');
+      return '<div class="fx-day' + (day.past ? ' is-past' : '') + '">' +
+        '<div class="fx-day-head"><b>' + esc(day.label) + '</b>' +
+          '<span>' + esc(String(day.date).slice(5)) + ' ' + esc(day.weekday) + '</span>' +
+          '<i>' + (day.matches || []).length + ' 场</i></div>' +
+        '<div class="fx-rows">' + rows + '</div>' +
+      '</div>';
+    }).join('');
+    box.innerHTML = toolbar + body;
+    if (state.fxEdit) {
+      const inp = $('#fxScH');
+      if (inp) inp.focus();
+    }
+  }
+
+  function paintHomeQuick() {
+    const box = $('#hhQuick');
+    if (!box) return;
+    const picks = [];
+    ((state.homeFx || {}).days || []).forEach((d) => {
+      if (d.past) return;
+      (d.matches || []).forEach((m) => picks.push(m));
+    });
+    const ok = picks.filter((m) =>
+      (state.teams || []).indexOf(m.home) >= 0 &&
+      (state.teams || []).indexOf(m.away) >= 0).slice(0, 5);
+    if (!ok.length) { box.innerHTML = ''; return; }
+    box.innerHTML = '<span class="hh-quick-lab">快速分析</span>' + ok.map((m) =>
+      '<button class="hh-chip" type="button" data-act="fx-analyze" data-h="' + esc(m.home) +
+        '" data-a="' + esc(m.away) + '">' + esc(m.home) + ' <i>vs</i> ' + esc(m.away) + '</button>'
+    ).join('');
+  }
+
+  function paintHomeSt() {
+    const box = $('#homeStBox');
+    if (!box) return;
+    const r = state.homeSt;
+    if (!r) { box.innerHTML = '<div class="home-load small">正在按真实比分统计…</div>'; return; }
+    const tables = r.tables || [];
+    if (!tables.length) {
+      box.innerHTML = '<div class="home-load small">还没有可统计的联赛。到「联赛」页给球队分配联赛后自动生成。</div>';
+      return;
+    }
+    if (!tables.some((t) => t.league === state.homeStLeague)) {
+      state.homeStLeague = tables[0].league;
+    }
+    const cur = tables.find((t) => t.league === state.homeStLeague) || tables[0];
+    const rows = cur.teams.slice()
+      .sort((a, b) => (b.pts - a.pts || b.gd - a.gd || b.gf - a.gf))
+      .slice(0, 6);
+    const sel = '<select class="rank-lg" id="homeStLeague" title="选择联赛">' +
+      tables.map((t) => '<option value="' + esc(t.league) + '"' +
+        (t.league === cur.league ? ' selected' : '') + '>' + esc(t.league) + '</option>').join('') +
+      '</select>';
+    const tr = rows.map((x, i) => '<tr>' +
+      '<td class="mono">' + (i + 1) + '</td>' +
+      '<td class="strong">' + tbadge(x.team, 'xs') + ' ' + esc(x.team) + '</td>' +
+      '<td class="mono">' + x.played + '</td>' +
+      '<td class="mono dim">' + x.w + '-' + x.d + '-' + x.l + '</td>' +
+      '<td class="mono ' + (x.gd > 0 ? 'pos' : x.gd < 0 ? 'neg' : 'dim') + '">' +
+        (x.gd > 0 ? '+' : '') + x.gd + '</td>' +
+      '<td class="mono st-pts">' + x.pts + '</td>' +
+    '</tr>').join('');
+    box.innerHTML = '<div class="rank-tools">' + sel +
+      '<span class="pill">' + cur.teams.length + ' 队 · ' + cur.games + ' 场</span>' +
+      '<button class="rf-btn" type="button" data-act="go-standings">查看完整 →</button></div>' +
+      '<div class="table-wrap"><table class="data home-st-table"><thead><tr>' +
+        '<th>#</th><th>球队</th><th>场</th><th>胜平负</th><th>净胜</th><th>积分</th>' +
+      '</tr></thead><tbody>' + tr + '</tbody></table></div>';
+  }
+
+  function plValue(k, v) {
+    if (v == null) return '—';
+    return k === 'rating' ? Number(v).toFixed(2) : String(v);
+  }
+
+  function paintHomePl() {
+    const box = $('#homePlBox');
+    if (!box) return;
+    const p = state.players || {};
+    const data = p.data;
+    const st = p.status || {};
+    if (!data) {
+      box.innerHTML = st.busy
+        ? '<div class="home-load"><span class="spinner"></span>球员数据首次抓取中…（约 1 分钟，完成后自动出现）</div>'
+        : '<div class="home-load">还没有球员数据。' +
+          '<button class="rf-btn" type="button" data-act="pl-refresh">立即抓取</button></div>';
+      return;
+    }
+    const lgs = data.leagues || {};
+    const names = Object.keys(lgs);
+    if (!names.length) { box.innerHTML = '<div class="home-load">暂无数据</div>'; return; }
+    const lgName = lgs[state.playersLeague] ? state.playersLeague
+      : (lgs['英超'] ? '英超' : names[0]);
+    const lg = lgs[lgName];
+    const cols = PL_STATS.map((x) => {
+      const k = x[0];
+      const rows = ((lg.stats || {})[k] || []).slice(0, 3).map((r, i) =>
+        '<div class="pl-mini-row"><span class="pl-mini-rank">' + (r.rank || i + 1) + '</span>' +
+        '<span class="pl-mini-name" title="' + esc(r.name) + '">' + esc(r.name) + '</span>' +
+        '<span class="pl-mini-team">' + esc(r.team) + '</span>' +
+        '<span class="pl-mini-v">' + esc(plValue(k, r.value)) + '</span></div>').join('');
+      return '<div class="pl-mini-col"><div class="pl-mini-head">' + x[1] + '</div>' +
+        (rows || '<div class="home-load small">暂无</div>') + '</div>';
+    }).join('');
+    box.innerHTML = '<div class="pl-mini">' + cols + '</div>' +
+      '<div class="rank-tools" style="margin-bottom:0">' +
+        '<span class="pill">' + esc(lgName) + ' · ' + esc(lg.season || '') + '</span>' +
+        '<span class="pill">更新于 ' + esc(String(data.updatedAt || '').slice(0, 16)) + '</span>' +
+        '<button class="rf-btn" type="button" data-act="go-players">查看完整 →</button></div>';
+  }
+
+  function fxFormHtml() {
+    const iso = (d) => d.getFullYear() + '-' + ('0' + (d.getMonth() + 1)).slice(-2) +
+      '-' + ('0' + d.getDate()).slice(-2);
+    const t = iso(new Date());
+    return '<div class="fx-form">' +
+      '<div class="fx-form-grid">' +
+        '<label class="fx-field"><span>日期</span>' +
+          '<input class="text-input" type="date" id="fxDate" value="' + t + '"></label>' +
+        '<label class="fx-field"><span>时间（可留空）</span><input class="text-input" id="fxTime" placeholder="20:00" maxlength="5"></label>' +
+        '<label class="fx-field"><span>联赛</span><input class="text-input" id="fxLeague" placeholder="可留空" maxlength="12"></label>' +
+        '<label class="fx-field"><span>主队</span><input class="text-input" id="fxHomeIn" list="teamOptions" placeholder="主队" maxlength="24"></label>' +
+        '<label class="fx-field"><span>客队</span><input class="text-input" id="fxAwayIn" list="teamOptions" placeholder="客队" maxlength="24"></label>' +
+      '</div>' +
+      '<button class="hh-go fx-save" type="button" data-act="fx-save">保存这场对阵</button>' +
+      '<p class="foot-note">独立于比分数据库，只写 数据/对阵表.json；保存后立即出现在上方对阵表</p>' +
+    '</div>';
+  }
+
+  function renderHome() {
+    const box = $('#view-home');
+    if (!box) return;
+    box.innerHTML = '<div class="grid">' +
+      homeHeroCard() +
+      quickPicksCard() +
+      card('未来两日对阵', '自己录入 · 赛后行内录比分（同步进数据库）· 日期过了也不会删除', '<div id="homeFxBox"></div>', 'span-12') +
+      card('录入对阵', '独立于比分数据库', fxFormHtml(), 'span-5') +
+      card('联赛积分榜', '按数据库真实比分统计', '<div id="homeStBox"></div>', 'span-7') +
+      card('球员数据排行', '每天 00:05 自动爬取 · 进球 / 助攻 / 评分', '<div id="homePlBox"></div>', 'span-12') +
+    '</div>';
+    $('#hhHome').value = state.params.home || '';
+    $('#hhAway').value = state.params.away || '';
+    paintHomeFx();
+    paintHomeQuick();
+    paintHomeSt();
+    paintHomePl();
+  }
+
+  function homeAnalyze(h, a) {
+    if (h == null) h = ($('#hhHome').value || '').trim();
+    if (a == null) a = ($('#hhAway').value || '').trim();
+    if (!h || !a) { toast('主队和客队都要选', true); return; }
+    if (h === a) { toast('主客队不能是同一支球队', true); return; }
+    if ((state.teams || []).indexOf(h) < 0) {
+      toast('数据库里没有「' + h + '」，先到左侧「添加球队」录入', true);
+      return;
+    }
+    if ((state.teams || []).indexOf(a) < 0) {
+      toast('数据库里没有「' + a + '」，先到左侧「添加球队」录入', true);
+      return;
+    }
+    state.params.home = h;
+    state.params.away = a;
+    const hi = $('#homeInput');
+    const ai = $('#awayInput');
+    if (hi) hi.value = h;
+    if (ai) ai.value = a;
+    renderAdj();
+    switchTab('analysis');
+    runAnalysis();
+  }
+
+  async function loadHomeFx() {
+    if (state.homeFxPhase === 'loading') return;
+    state.homeFxPhase = 'loading';
+    if (!state.homeFx) paintHomeFx();
+    try {
+      state.homeFx = await api('/api/fixtures');
+      state.homeFxError = '';
+    } catch (e) {
+      state.homeFxError = e.message;
+    }
+    state.homeFxPhase = '';
+    paintHomeFx();
+    paintHomeQuick();
+  }
+
+  async function loadHomeSt() {
+    if (state.homeSt) { paintHomeSt(); return; }
+    try {
+      state.homeSt = await api('/api/standings', payload());
+    } catch (e) { /* 忽略：首页预览失败不影响其他 */ }
+    paintHomeSt();
+  }
+
+  async function loadPlayers() {
+    if (state.playersPhase === 'loading') return;
+    state.playersPhase = 'loading';
+    try {
+      const r = await api('/api/players');
+      state.players = r;
+      state.playersError = '';
+      const st = r.status || {};
+      if (!r.data && !st.lastError) {
+        if (!st.busy) await api('/api/players/refresh', {});
+        pollPlayers(5000);
+      }
+    } catch (e) {
+      state.playersError = e.message;
+    }
+    state.playersPhase = '';
+    paintHomePl();
+    paintPlayers();
+  }
+
+  function pollPlayers(delay) {
+    clearTimeout(state.plPoll);
+    state.plPoll = setTimeout(async () => {
+      let r = null;
+      try { r = await api('/api/players'); } catch (e) { /* 忽略 */ }
+      if (r) {
+        state.players = r;
+        paintHomePl();
+        paintPlayers();
+      }
+      const st = (r && r.status) || {};
+      if (r && (st.busy || !r.data)) pollPlayers(5000);
+    }, delay || 5000);
+  }
+
+  async function refreshPlayers() {
+    try {
+      const r = await api('/api/players/refresh', {});
+      toast(r.started ? '已开始抓取球员数据（约 1 分钟）' : '抓取任务已在跑，稍等');
+      if (state.players) state.players.status = r.status || {};
+      paintHomePl();
+      paintPlayers();
+      pollPlayers(4000);
+    } catch (e) {
+      toast('触发失败：' + e.message, true);
+    }
+  }
+
+  async function saveFxManual() {
+    const body = {
+      date: $('#fxDate').value,
+      time: ($('#fxTime').value || '').trim(),
+      league: ($('#fxLeague').value || '').trim(),
+      home: ($('#fxHomeIn').value || '').trim(),
+      away: ($('#fxAwayIn').value || '').trim(),
+    };
+    try {
+      await api('/api/fixtures/add', body);
+      toast('已保存：' + body.home + ' vs ' + body.away);
+      $('#fxHomeIn').value = '';
+      $('#fxAwayIn').value = '';
+      state.homeFx = null;
+      await loadHomeFx();
+    } catch (e) {
+      toast('保存失败：' + e.message, true);
+    }
+  }
+
+  async function deleteFxManual(id) {
+    try {
+      await api('/api/fixtures/delete', { id: id });
+      toast('已删除这场对阵');
+      if (state.fxEdit === id) state.fxEdit = '';
+      state.homeFx = null;
+      await loadHomeFx();
+    } catch (e) {
+      toast('删除失败：' + e.message, true);
+    }
+  }
+
+  function fxScoreEdit(id) {
+    state.fxEdit = state.fxEdit === id ? '' : id;
+    paintHomeFx();
+  }
+
+  async function saveFixtureScore(id) {
+    const h = $('#fxScH');
+    const a = $('#fxScA');
+    const hg = h ? h.value.trim() : '';
+    const ag = a ? a.value.trim() : '';
+    if (hg === '' || ag === '') { toast('主队和客队的进球都要填', true); return; }
+    const saveBtn = $('.fx-sc-save');
+    if (saveBtn) { saveBtn.disabled = true; saveBtn.textContent = '保存中…'; }
+    try {
+      const r = await api('/api/fixtures/score', { id: id, hg: Number(hg), ag: Number(ag) });
+      state.fxEdit = '';
+      toast('比分 ' + hg + ' : ' + ag + ' 已记下 · ' +
+        (r.db === 'updated' ? '数据库里这场已改成新比分'
+          : r.db === 'added' ? '已同步进数据库，模型会自动重算'
+            : '数据库里已有同样的比分'));
+      state.homeFx = null;
+      await loadHomeFx();
+      if (r.db === 'added' || r.db === 'updated') {
+        state.homeSt = null;            // 数据库变了，首页积分榜预览也刷新
+        refreshDatasets();
+        loadHomeSt();
+      }
+    } catch (e) {
+      if (saveBtn) { saveBtn.disabled = false; saveBtn.textContent = '保存'; }
+      toast('保存失败：' + e.message, true);
+    }
+  }
+
+  function loadHome() {
+    loadHomeFx();
+    loadHomeSt();
+    loadPlayers();
+  }
+
+  // ---------------------------------------------------------------- 球员榜
+  function renderPlayers() {
+    const box = $('#view-players');
+    if (!box) return;
+    box.innerHTML = '<div class="grid"><section class="card span-12">' +
+      '<div class="card-head"><div class="card-title"><i></i>球员数据排行</div>' +
+        '<span class="card-note">FotMob 联赛榜单 · 每天 00:05 自动爬取 · 每榜前 15 名</span></div>' +
+      '<div id="plBody"></div>' +
+    '</section></div>';
+    paintPlayers();
+  }
+
+  function paintPlayers() {
+    const box = $('#plBody');
+    if (!box) return;
+    const p = state.players || {};
+    const data = p.data;
+    const st = p.status || {};
+    if (!data) {
+      const err = state.playersError || st.lastError;
+      box.innerHTML = st.busy
+        ? '<div class="home-load"><span class="spinner"></span>首次抓取中…（8 个联赛 × 3 个榜单，约 1 分钟）</div>'
+        : (err ? '<div class="home-load err">上次抓取失败：' + esc(err) + '</div>' : '') +
+          '<div style="margin:12px 0"><button class="rf-btn" type="button" data-act="pl-refresh">立即抓取</button></div>';
+      return;
+    }
+    const lgs = data.leagues || {};
+    const names = Object.keys(lgs);
+    if (!names.length) { box.innerHTML = '<div class="home-load">暂无数据</div>'; return; }
+    if (!lgs[state.playersLeague]) {
+      state.playersLeague = lgs['英超'] ? '英超' : names[0];
+    }
+    const lg = lgs[state.playersLeague];
+    const lgBtns = names.map((n) => '<button class="st-sort' +
+      (n === state.playersLeague ? ' is-on' : '') + '" type="button" data-act="pl-league"' +
+      ' data-lg="' + esc(n) + '">' + esc(n) + '</button>').join('');
+    const statBtns = PL_STATS.map((x) => '<button class="st-sort' +
+      (x[0] === state.playersStat ? ' is-on' : '') + '" type="button" data-act="pl-stat"' +
+      ' data-stat="' + x[0] + '">' + x[1] + '</button>').join('');
+    const rows = (lg.stats || {})[state.playersStat] || [];
+    const valHead = state.playersStat === 'rating' ? '评分'
+      : state.playersStat === 'goals' ? '进球' : '助攻';
+    const body = rows.length
+      ? '<div class="table-wrap"><table class="data pl-table"><thead><tr>' +
+        '<th>#</th><th>球员</th><th>球队</th><th>' + valHead + '</th><th>出场</th><th>分钟</th>' +
+        '</tr></thead><tbody>' +
+        rows.map((r) => '<tr>' +
+          '<td class="mono">' + (r.rank == null ? '—' : r.rank) + '</td>' +
+          '<td class="strong">' + esc(r.name) + '</td>' +
+          '<td>' + esc(r.team) + '</td>' +
+          '<td class="mono">' + esc(plValue(state.playersStat, r.value)) + '</td>' +
+          '<td class="mono dim">' + (r.matches == null ? '—' : r.matches) + '</td>' +
+          '<td class="mono dim">' + (r.minutes == null ? '—' : r.minutes) + '</td></tr>').join('') +
+        '</tbody></table></div>'
+      : '<div class="home-load small">这个榜单暂无数据</div>';
+    box.innerHTML =
+      '<div class="rank-tools"><span class="st-sorts">' + lgBtns + '</span>' +
+        '<span class="rank-status">更新时间 ' + esc(String(data.updatedAt || '').slice(0, 16)) +
+        '（每日 00:05 自动更新）</span>' +
+        '<button class="rf-btn" type="button" data-act="pl-refresh">立即更新</button></div>' +
+      '<div class="rank-tools"><span class="st-sorts">' + statBtns + '</span>' +
+        '<span class="pill">' + esc(lg.season || '') + ' 赛季</span>' +
+        (st.busy ? '<span class="pill gold">● 正在抓取…</span>' : '') + '</div>' +
+      body +
+      (data.errors && data.errors.length
+        ? '<p class="card-note" style="margin:10px 0 0">部分联赛没抓到：' +
+          esc(data.errors.join('；')) + '</p>' : '');
+  }
+
+  // ---------------------------------------------------------------- 球队对比
+  function cmpRowHtml(label, va, vb, opt) {
+    opt = opt || {};
+    const dg = opt.digits == null ? 2 : opt.digits;
+    const lowerBetter = !!opt.lowerBetter;
+    const max = Math.max(Math.abs(va || 0), Math.abs(vb || 0), 1e-9);
+    const wa = Math.max(2, Math.abs(va || 0) / max * 100);
+    const wb = Math.max(2, Math.abs(vb || 0) / max * 100);
+    const aWin = va != null && vb != null && (lowerBetter ? va < vb : va > vb);
+    const bWin = va != null && vb != null && (lowerBetter ? vb < va : vb > va);
+    const fmt = (v) => (v == null ? '—' : Number(v).toFixed(dg));
+    return '<div class="cmp-row">' +
+      '<span class="cmp-v a' + (aWin ? ' win' : '') + '">' + fmt(va) + '</span>' +
+      '<div class="cmp-track a"><i class="' + (aWin ? 'win' : '') + '" style="width:' + wa.toFixed(1) + '%"></i></div>' +
+      '<span class="cmp-k">' + label + '</span>' +
+      '<div class="cmp-track b"><i class="' + (bWin ? 'win' : '') + '" style="width:' + wb.toFixed(1) + '%"></i></div>' +
+      '<span class="cmp-v b' + (bWin ? ' win' : '') + '">' + fmt(vb) + '</span>' +
+    '</div>';
+  }
+
+  function cmpFormSide(p) {
+    const r = p.recentForm;
+    if (!r || !r.n) {
+      return '<div class="rf-side"><div class="rf-head"><span class="rf-team">' +
+        esc(p.team) + '</span></div><div class="rf-sum dim">暂时没有比赛</div></div>';
+    }
+    const chips = r.games.map((g) =>
+      '<span class="rf-chip ' + g.res + '" title="' + esc(g.date) + ' · ' + g.venue + '场对阵 ' +
+        esc(g.opp) + ' · ' + esc(g.score) + '">' + { W: '胜', D: '平', L: '负' }[g.res] + '</span>').join('');
+    const fr = r.points / (r.n * 3);
+    const tone = fr >= 0.65 ? 'hot' : (fr <= 0.30 ? 'cold' : '');
+    const toneTxt = fr >= 0.65 ? '状态火热' : (fr <= 0.30 ? '状态低迷' : '状态中性');
+    return '<div class="rf-side">' +
+      '<div class="rf-head"><span class="rf-team">' + esc(p.team) + '</span>' +
+        '<span class="rf-sum">近 ' + r.n + ' 场 <b>' + r.w + '胜' + r.d + '平' + r.l + '负</b>' +
+          ' · 场均进 <b>' + num(r.gfAvg) + '</b> 失 <b>' + num(r.gaAvg) + '</b>' +
+          ' · <span class="rf-tone ' + tone + '">' + toneTxt + '</span></span></div>' +
+      '<div class="rf-games">' + chips + '</div>' +
+    '</div>';
+  }
+
+  function renderCompareResult(d) {
+    const box = $('#cmpBody');
+    if (!box) return;
+    const A = d.a, B = d.b, m = d.matchup, h = d.h2h;
+    const side = (p, cls) =>
+      '<div class="cmp-hero-side ' + cls + '">' +
+        tbadge(p.team, 'crest-lg') +
+        '<span class="cmp-hero-name" data-open-team="' + esc(p.team) +
+          '" title="点击查看 ' + esc(p.team) + ' 的球队卡">' + esc(p.team) + '</span>' +
+        '<span class="cmp-hero-sub">' +
+          (p.league ? '<span class="tag-league">' + esc(p.league) + '</span>' : '') +
+          '<span>实力榜 #' + p.rankOverall + '/' + p.nTeams + '</span>' +
+          '<span>' + p.games + ' 场样本</span></span>' +
+      '</div>';
+    const seg = (cls, p, label) =>
+      '<div class="prob-seg ' + cls + '" style="width:' + (p * 100).toFixed(2) + '%">' +
+        '<span class="v">' + pct(p) + '</span>' +
+        (p > 0.085 ? '<span class="k">' + label + '</span>' : '') +
+      '</div>';
+
+    const idx = cmpRowHtml('进攻指数', A.attack, B.attack) +
+      cmpRowHtml('防守指数', A.defense, B.defense, { lowerBetter: true }) +
+      cmpRowHtml('综合指数', A.overall, B.overall) +
+      cmpRowHtml('跨联综合', A.crossOverall, B.crossOverall) +
+      cmpRowHtml('参考综合', A.refOverall, B.refOverall) +
+      '<p class="card-note" style="margin:10px 0 0">进攻 &gt; 1 表示比联赛平均强；防守 &lt; 1 表示更难丢球；' +
+      '综合 = 进攻 ÷ 防守；跨联综合 = 综合 × 联赛强度（' + esc(A.league || '未分配') + ' ×' + num(A.strength) +
+      ' vs ' + esc(B.league || '未分配') + ' ×' + num(B.strength) + '）；' +
+      '参考综合 = 综合 × 赛程含金量 × 样本可信度（实力榜默认口径）。同联赛对比看「综合指数」即可。</p>';
+
+    const statRow = (label, va, vb) =>
+      '<tr><td class="strong">' + label + '</td>' +
+      '<td class="mono">' + va + '</td><td class="mono">' + vb + '</td></tr>';
+    const wdl = (x) => x.w + '-' + x.d + '-' + x.l;
+    const stats = '<div class="table-wrap"><table class="data">' +
+      '<thead><tr><th>指标</th><th>' + esc(A.team) + '</th><th>' + esc(B.team) + '</th></tr></thead><tbody>' +
+      statRow('场次', A.total.games, B.total.games) +
+      statRow('胜-平-负', wdl(A.total), wdl(B.total)) +
+      statRow('场均进球', num(A.total.gfAvg), num(B.total.gfAvg)) +
+      statRow('场均失球', num(A.total.gaAvg), num(B.total.gaAvg)) +
+      statRow('场均积分', num(A.total.ppg), num(B.total.ppg)) +
+      statRow('主场战绩', wdl(A.home), wdl(B.home)) +
+      statRow('客场战绩', wdl(A.away), wdl(B.away)) +
+      statRow('预期进/失（主场）',
+        num(A.vsAvg.homeFor) + ' / ' + num(A.vsAvg.homeAgainst),
+        num(B.vsAvg.homeFor) + ' / ' + num(B.vsAvg.homeAgainst)) +
+      '</tbody></table></div>' +
+      '<p class="card-note" style="margin:10px 0 0">预期进/失 = 对联赛平均对手的期望，不含赛前修正。</p>';
+
+    // 历史交锋：直接复用 h2hBlock（构造它认识的字段）
+    const h2hHtml = h2hBlock({
+      fixture: { home: A.team, away: B.team },
+      h2h: { games: h.games, homeWins: h.aWins, draws: h.draws, awayWins: h.bWins,
+             avgHome: h.avgA, avgAway: h.avgB, recent: h.recent },
+    });
+
+    box.innerHTML = '<div class="grid">' +
+      '<section class="card hero span-12">' +
+        '<div class="cmp-hero-top">' +
+          side(A, 'a') +
+          '<div class="cmp-mid">' +
+            '<div class="cmp-caption">中立场对决（不含赛前修正）</div>' +
+            '<div class="prob-wrap"><div class="prob-bar">' +
+              seg('home', m.pA, esc(A.team) + ' 胜') +
+              seg('draw', m.pD, '平') +
+              seg('away', m.pB, esc(B.team) + ' 胜') +
+            '</div></div>' +
+            '<div class="cmp-meta">λ ' + num(m.lambdaA) + ' : ' + num(m.lambdaB) +
+              ' · 最可能比分 ' + m.topScore + '（' + pct(m.topScoreP) + '）' +
+              (m.leagueRatio !== 1 ? ' · 联赛强度修正 ×' + num(m.leagueRatio, 3) : '') + '</div>' +
+          '</div>' +
+          side(B, 'b') +
+        '</div>' +
+        '<div class="cmp-actions">' +
+          '<button class="rf-btn" type="button" data-act="cmp-analyze">用这两队做完整分析 →</button>' +
+          '<span class="cmp-hint">' + esc(d.dataName) + ' · ' + d.nMatches +
+            ' 场样本 · 参考日 ' + esc(d.refDate) + '</span>' +
+        '</div>' +
+      '</section>' +
+      card('实力指数对比', '联赛平均 = 1.00', idx, 'span-7') +
+      card('战绩对比', '全部历史 · 积分按 3/1/0', stats, 'span-5') +
+      card('近期状态', '最近 5 场 · 最近在前',
+        '<div class="rf-wrap">' + cmpFormSide(A) + cmpFormSide(B) + '</div>', 'span-12') +
+      card('历史交锋', esc(A.team) + ' 视角', h2hHtml, 'span-12') +
+    '</div>';
+  }
+
+  function renderCompareShell() {
+    const host = $('#view-compare');
+    if (!host) return;
+    const p = state.params;
+    const a = state.cmp.a || p.home || (state.teams[0] || '');
+    const b = state.cmp.b || p.away || (state.teams[1] || '');
+    state.cmp.a = a;
+    state.cmp.b = b;
+    host.innerHTML =
+      '<section class="card span-12">' +
+        '<div class="cmp-pick">' +
+          '<div class="cmp-pick-side"><label>球队 A</label>' +
+            '<input id="cmpA" class="text-input team-input" list="teamOptions" autocomplete="off" ' +
+              'spellcheck="false" placeholder="输入或选择球队" value="' + esc(a) + '"></div>' +
+          '<span class="cmp-vs">VS</span>' +
+          '<div class="cmp-pick-side"><label>球队 B</label>' +
+            '<input id="cmpB" class="text-input team-input" list="teamOptions" autocomplete="off" ' +
+              'spellcheck="false" placeholder="输入或选择球队" value="' + esc(b) + '"></div>' +
+          '<button class="cmp-run" id="cmpRun" type="button">开始对比</button>' +
+        '</div>' +
+        '<p class="card-note" style="margin:10px 0 0">按当前数据源与模型参数计算（半衰期 ' +
+          p.halfLife + ' 天 · 岭正则 ' + Number(p.ridge).toFixed(2) +
+          '）· 中立场对决不含赛前修正 · 支持输入队名片段检索</p>' +
+      '</section>' +
+      '<div id="cmpBody"></div>';
+    if (a && b && a !== b) runCompare();
+    else $('#cmpBody').innerHTML = '<div class="cmp-loading">选两支球队开始对比</div>';
+  }
+
+  function renderCompare() {
+    const aEl = $('#cmpA'), bEl = $('#cmpB');
+    if (!aEl) { renderCompareShell(); return; }
+    // 壳已存在：首次进入时分析可能还没跑完，补全空输入
+    if (!aEl.value && state.params.home) { aEl.value = state.params.home; state.cmp.a = state.params.home; }
+    if (bEl && !bEl.value && state.params.away) { bEl.value = state.params.away; state.cmp.b = state.params.away; }
+    if (state.cmp.result) renderCompareResult(state.cmp.result);
+    else if (aEl.value && bEl && bEl.value && aEl.value !== bEl.value) runCompare();
+  }
+
+  async function runCompare() {
+    const aEl = $('#cmpA'), bEl = $('#cmpB');
+    const a = (aEl ? aEl.value : state.cmp.a || '').trim();
+    const b = (bEl ? bEl.value : state.cmp.b || '').trim();
+    if (!a || !b) { toast('两支球队都要选', true); return; }
+    if (a === b) { toast('选两支不同的球队才能对比', true); return; }
+    if (state.cmp.busy) return;
+    state.cmp.busy = true;
+    state.cmp.a = a;
+    state.cmp.b = b;
+    const box = $('#cmpBody');
+    const btn = $('#cmpRun');
+    if (box) box.innerHTML = '<div class="cmp-loading">对比中…</div>';
+    if (btn) { btn.disabled = true; btn.textContent = '对比中…'; }
+    try {
+      const body = {
+        dataFile: state.params.dataFile, teamA: a, teamB: b,
+        halfLife: state.params.halfLife, ridge: state.params.ridge,
+      };
+      if (state.params.dataFile === MANUAL_KEY) body.matches = state.matches;
+      const d = await api('/api/compare', body);
+      state.cmp.result = d;
+      renderCompareResult(d);
+    } catch (e) {
+      if (box) box.innerHTML = '<div class="error-box">' + esc(e.message) + '</div>';
+    } finally {
+      state.cmp.busy = false;
+      const btn2 = $('#cmpRun');
+      if (btn2) { btn2.disabled = false; btn2.textContent = '开始对比'; }
+    }
+  }
+
+  function cmpAnalyze() {
+    const d = state.cmp.result;
+    if (!d) return;
+    state.params.home = d.a.team;
+    state.params.away = d.b.team;
+    const hi = $('#homeInput');
+    const ai = $('#awayInput');
+    if (hi) hi.value = d.a.team;
+    if (ai) ai.value = d.b.team;
+    switchTab('analysis');
+    runAnalysis();
+  }
+
+  // ---------------------------------------------------------------- 球队详情
+  let teamSeq = 0;
+  let teamDetail = null;
+
+  function tdFrHtml(r, i) {
+    return '<div class="td-fr" data-i="' + i + '">' +
+      '<span class="fr ' + r.res + '">' + ({ W: '胜', D: '平', L: '负' }[r.res]) + '</span>' +
+      '<span class="td-fr-date">' + esc(String(r.date).slice(5)) + '</span>' +
+      '<span class="td-fr-opp">' + (r.venue === 'H' ? '主' : '客') + ' ' +
+        '<span class="team-link" data-open-team="' + esc(r.opp) + '" title="点击查看 ' + esc(r.opp) + ' 的球队卡">' + esc(r.opp) + '</span></span>' +
+      '<span class="td-fr-score">' + r.gf + '-' + r.ga + '</span>' +
+      (r.ht ? '<span class="td-fr-ht" title="半场比分">半 ' + esc(r.ht) + '</span>' : '') +
+      '<button class="td-fr-edit" data-edit="' + i + '" title="修改这一场">✎</button>' +
+    '</div>';
+  }
+
+  function tdFrForm(r, i) {
+    const home = r.venue === 'H';
+    const htp = String(r.ht || '').split('-');
+    const hth = htp.length === 2 ? htp[0] : '';
+    const hta = htp.length === 2 ? htp[1] : '';
+    return '<div class="td-fr is-editing" data-i="' + i + '">' +
+      '<input class="td-me-date" type="date" value="' + esc(r.date) + '" title="日期">' +
+      '<select class="td-me-venue" title="本队主/客">' +
+        '<option value="H"' + (home ? ' selected' : '') + '>主</option>' +
+        '<option value="A"' + (home ? '' : ' selected') + '>客</option></select>' +
+      '<input class="td-me-opp" list="teamOptions" value="' + esc(r.opp) + '" maxlength="24" placeholder="对手">' +
+      '<span class="td-me-score" title="本队进球 - 对方进球">' +
+        '<input class="td-me-gf" type="number" min="0" max="30" value="' + r.gf + '">' +
+        '<span>-</span>' +
+        '<input class="td-me-ga" type="number" min="0" max="30" value="' + r.ga + '">' +
+      '</span>' +
+      '<span class="td-me-ht" title="半场比分（可选）：本队 - 对方">半 ' +
+        '<input class="td-me-hth" type="number" min="0" max="30" value="' + hth + '" placeholder="—">' +
+        '<span>-</span>' +
+        '<input class="td-me-hta" type="number" min="0" max="30" value="' + hta + '" placeholder="—">' +
+      '</span>' +
+      '<span class="td-me-actions">' +
+        '<button class="td-me-save" data-i="' + i + '">保存</button>' +
+        '<button class="td-me-cancel" data-i="' + i + '">取消</button>' +
+      '</span>' +
+    '</div>';
+  }
+
+  const tdIdx = (label, value, rankText) =>
+    '<div class="td-idx-cell">' +
+      '<div class="k">' + label + '</div>' +
+      '<div class="v">' + num(value) + '</div>' +
+      '<div class="s">' + rankText + '</div>' +
+    '</div>';
+
+  const tdStatRow = (label, b) =>
+    '<tr>' +
+      '<td class="strong">' + label + '</td>' +
+      '<td>' + b.games + '</td>' +
+      '<td>' + b.w + '-' + b.d + '-' + b.l + '</td>' +
+      '<td>' + b.gf + ' / ' + b.ga + '</td>' +
+      '<td>' + num(b.gfAvg) + '</td>' +
+      '<td>' + num(b.gaAvg) + '</td>' +
+      '<td>' + b.pts + '</td>' +
+    '</tr>';
+
+  const tdVsRow = (label, f, a) =>
+    '<div class="td-vs-row"><span>' + label + '</span>' +
+      '<span>预期进 <b class="g">' + num(f) + '</b> · 失 <b class="r">' + num(a) + '</b></span></div>';
+
+  function teamDetailHtml(t) {
+    const form = (t.recent || []).map((r, i) => tdFrHtml(r, i)).join('');
+    const similar = (t.similar || [])
+      .filter((s) => !state.hintHidden[hintKey(t.team, s.team)])
+      .map((s) =>
+        '<div class="td-sim">' +
+          '<span class="td-sim-name">' + esc(s.team) + '</span>' +
+          '<span class="td-sim-meta">' + s.games + ' 场 · ' + esc(s.reason) + '</span>' +
+          '<button class="td-merge" data-keep="' + esc(t.team) + '" data-drop="' + esc(s.team) + '" ' +
+            'title="把「' + esc(s.team) + '」并入本队">合并到本队</button>' +
+          '<button class="td-merge-ignore" data-a="' + esc(t.team) + '" data-b="' + esc(s.team) + '">忽略</button>' +
+        '</div>').join('');
+    const similarBox = similar
+      ? '<section class="td-box td-full td-warn">' +
+          '<div class="td-h">疑似同一支球队</div>' + similar +
+          '<div class="td-note">只是提醒，不会自动合并。确认是同一支球队后再合并；数据源文件会先自动备份。</div>' +
+        '</section>'
+      : '';
+
+    const split = t.split
+      ? '<div class="td-split">' +
+          '<span>主场：进攻 ×<b>' + num(t.split.homeAtt) + '</b> · 失球 ×<b>' + num(t.split.homeDef) + '</b></span>' +
+          '<span>客场：进攻 ×<b>' + num(t.split.awayAtt) + '</b> · 失球 ×<b>' + num(t.split.awayDef) + '</b></span>' +
+        '</div>'
+      : '<div class="td-note">每队样本不足，模型未启用主客拆分（每队加权 ≥12 场才启用）。</div>';
+
+    const lgOpts = (t.leagueOptions || []).slice();
+    if (t.league && lgOpts.indexOf(t.league) < 0) lgOpts.push(t.league);
+    const lgbar = '<div class="td-lgbar">' +
+      '<span class="td-lgbar-k">联赛归属</span>' +
+      '<select class="td-league-sel" title="分配联赛后，跨联赛对阵会按联赛强度折算；同联赛对阵强度自动抵消">' +
+        '<option value=""' + (t.league ? '' : ' selected') + '>（未分配）</option>' +
+        lgOpts.map((n) => '<option value="' + esc(n) + '"' +
+          (n === t.league ? ' selected' : '') + '>' + esc(n) + '</option>').join('') +
+      '</select>' +
+      (t.league
+        ? '<span class="td-lgbar-tip">跨联赛对阵按联赛强度折算 · 同联赛自动抵消</span>'
+        : (t.leagueGuess
+            ? '<span class="td-lgbar-tip">未保存归属，分析时按词典自动识别为「' + esc(t.leagueGuess) + '」</span>'
+            : '<span class="td-lgbar-tip">未分配时跨联赛对阵按强度 1.00 处理</span>')) +
+    '</div>';
+
+    return '<div class="td-hero">' +
+        tbadge(t.team, 'crest-lg') +
+        '<div class="td-hero-txt">' +
+          '<div class="td-name">' + esc(t.team) +
+            '<button class="td-rename" type="button" title="修改球队名字：数据文件里所有比赛的主客两侧会同步改名">✎ 改名</button></div>' +
+          '<div class="td-sub">' +
+            (t.league
+              ? '<span class="tag-league">' + esc(t.league) + '</span> · '
+              : (t.leagueGuess
+                  ? '<span class="tag-league is-guess" title="未保存归属，分析时按内置词典自动识别">自动 ' + esc(t.leagueGuess) + '</span> · '
+                  : '')) +
+            esc(t.dataName) + ' · ' + t.games + ' 场样本 · 半衰期 ' +
+            t.halfLife + ' 天 · 参考日 ' + esc(t.refDate) + ' · 点 ✎ 可改比赛、队名</div>' +
+        '</div>' +
+        '<div class="td-ranks">' +
+          '<span class="pill green">实力榜 <b>#' + t.rankOverall + '</b>/' + t.nTeams + '</span>' +
+          '<span class="pill">进攻 <b>#' + t.rankAttack + '</b></span>' +
+          '<span class="pill">防守 <b>#' + t.rankDefense + '</b></span>' +
+        '</div>' +
+        '<div class="td-fix">' +
+          '<button class="td-fix-btn" data-fix="home" type="button" ' +
+            'title="把 ' + esc(t.team) + ' 设为主队并立刻分析">设为主队</button>' +
+          '<button class="td-fix-btn" data-fix="away" type="button" ' +
+            'title="把 ' + esc(t.team) + ' 设为客队并立刻分析">设为客队</button>' +
+        '</div>' +
+      '</div>' +
+      lgbar +
+      '<div class="td-kpis">' +
+        '<div class="td-kpi"><div class="k">战绩</div><div class="v">' +
+          t.total.w + '胜 ' + t.total.d + '平 ' + t.total.l + '负</div>' +
+          '<div class="s">' + t.total.games + ' 场 · ' + t.total.pts + ' 分</div></div>' +
+        '<div class="td-kpi green"><div class="k">场均进球</div><div class="v">' + num(t.total.gfAvg) +
+          '</div><div class="s">共进 ' + t.total.gf + ' 球</div></div>' +
+        '<div class="td-kpi"><div class="k">场均失球</div><div class="v">' + num(t.total.gaAvg) +
+          '</div><div class="s">共丢 ' + t.total.ga + ' 球</div></div>' +
+        '<div class="td-kpi"><div class="k">净胜球</div><div class="v">' +
+          (t.total.gf - t.total.ga > 0 ? '+' : '') + (t.total.gf - t.total.ga) +
+          '</div><div class="s">进 ' + t.total.gf + ' · 失 ' + t.total.ga + '</div></div>' +
+      '</div>' +
+      '<div class="td-cols">' +
+        '<section class="td-box">' +
+          '<div class="td-h">模型指数 <span>联赛平均 = 1.00</span></div>' +
+          '<div class="td-idx">' +
+            tdIdx('进攻', t.attack, '第 ' + t.rankAttack + ' / ' + t.nTeams) +
+            tdIdx('防守', t.defense, '第 ' + t.rankDefense + ' / ' + t.nTeams) +
+            tdIdx('综合', t.overall, '进攻 ÷ 防守') +
+            tdIdx('参考综合', t.refOverall, '实力榜第 ' + t.rankOverall + ' / ' + t.nTeams) +
+          '</div>' +
+          '<div class="td-note">进攻 &gt; 1 表示比联赛平均强；防守 &lt; 1 表示比平均更难丢球；综合 = 进攻 ÷ 防守；' +
+            '参考综合 = 综合 × 赛程含金量 ' + num(t.sos, 2) + ' × 样本可信度 ' + num(t.trust, 2) +
+            '（低含金量对局与小样本会被压低，实力榜默认口径）。</div>' +
+          split +
+        '</section>' +
+        '<section class="td-box">' +
+          '<div class="td-h">对联赛平均对手的预期</div>' +
+          '<div class="td-vs">' +
+            tdVsRow('主场', t.vsAvg.homeFor, t.vsAvg.homeAgainst) +
+            tdVsRow('客场', t.vsAvg.awayFor, t.vsAvg.awayAgainst) +
+          '</div>' +
+          '<div class="td-note">按联赛场均 ' + num(t.leagueAvg) + ' 球、主场系数 ×' +
+            num(t.homeAdvMult) + ' 折算，不含任何赛前修正。</div>' +
+        '</section>' +
+      '</div>' +
+      '<section class="td-box td-full">' +
+        '<div class="td-h">主客场战绩</div>' +
+        '<table class="td-table">' +
+          '<thead><tr><th>范围</th><th>场次</th><th>胜-平-负</th><th>进 / 失</th>' +
+          '<th>场均进</th><th>场均失</th><th>积分</th></tr></thead>' +
+          '<tbody>' +
+            tdStatRow('总计', t.total) +
+            tdStatRow('主场', t.home) +
+            tdStatRow('客场', t.away) +
+          '</tbody></table>' +
+      '</section>' +
+      similarBox +
+      '<section class="td-box td-full">' +
+        '<div class="td-h">最近 ' + (t.recent || []).length +
+        ' 场 <span>点 ✎ 修改 · 点「补录」把新比赛直接写进当前数据源</span>' +
+        '<button class="td-fr-add" type="button" data-add-match="1" ' +
+          'title="以本队为中心补录一场比赛（只需填对手和比分）">＋ 补录比赛</button></div>' +
+        '<div class="td-form">' + form + '</div>' +
+      '</section>';
+  }
+
+  function openTeam(team) {
+    const modal = $('#teamModal');
+    const body = $('#teamModalBody');
+    if (!modal || !body) return;
+    modal.classList.add('show');
+    modal.setAttribute('aria-hidden', 'false');
+    document.body.classList.add('modal-open');
+    body.innerHTML = '<div class="skeleton" style="height:200px"></div>';
+    const seq = ++teamSeq;
+    const p = state.params;
+    const req = { dataFile: p.dataFile, team: team, halfLife: p.halfLife, ridge: p.ridge };
+    if (p.dataFile === MANUAL_KEY) req.matches = state.matches;
+    return api('/api/team', req).then((d) => {
+      if (seq !== teamSeq) return;
+      teamDetail = d;
+      body.innerHTML = teamDetailHtml(d);
+    }).catch((e) => {
+      if (seq !== teamSeq) return;
+      body.innerHTML = '<div class="error-box">' + esc(e.message) + '</div>';
+    });
+  }
+
+  function closeTeam() {
+    const modal = $('#teamModal');
+    if (!modal) return;
+    teamSeq += 1;
+    teamDetail = null;
+    // aria-hidden 前先把焦点从弹窗内移出，否则浏览器报 a11y 警告
+    const focused = document.activeElement;
+    if (focused && modal.contains(focused) && focused.blur) focused.blur();
+    modal.classList.remove('show');
+    modal.setAttribute('aria-hidden', 'true');
+    document.body.classList.remove('modal-open');
+  }
+
+  // ---------------------------------------------------------------- 球队改名
+  let teamRenameBackup = '';
+
+  function startTeamRename() {
+    const t = teamDetail;
+    const box = $('#teamModalBody .td-name');
+    if (!t || !box || box.classList.contains('is-editing')) return;
+    teamRenameBackup = box.innerHTML;
+    box.classList.add('is-editing');
+    box.innerHTML =
+      '<input class="td-rename-input" type="text" maxlength="24" value="' + esc(t.team) + '" ' +
+        'placeholder="新队名" spellcheck="false">' +
+      '<button class="td-rename-save" type="button">保存</button>' +
+      '<button class="td-rename-cancel" type="button">取消</button>';
+    const input = box.querySelector('.td-rename-input');
+    if (input) { input.focus(); input.select(); }
+  }
+
+  function cancelTeamRename() {
+    const box = $('#teamModalBody .td-name.is-editing');
+    if (!box) return;
+    box.classList.remove('is-editing');
+    box.innerHTML = teamRenameBackup;
+  }
+
+  async function saveTeamRename() {
+    const t = teamDetail;
+    const box = $('#teamModalBody .td-name.is-editing');
+    if (!t || !box) return;
+    const input = box.querySelector('.td-rename-input');
+    const name = ((input && input.value) || '').trim();
+    const old = t.team;
+    if (!name) { toast('队名不能为空', true); return; }
+    if (name === old) { cancelTeamRename(); return; }
+    if (name.length > 24) { toast('队名最多 24 个字', true); return; }
+    if ((state.teams || []).some((x) => x === name)) {
+      // 已存在同名球队：改名转为合并（把本队全部比赛并入同名队）
+      cancelTeamRename();
+      toast('已有同名球队「' + name + '」，改为合并…');
+      mergeTeams(name, old);
+      return;
+    }
+    const btn = box.querySelector('.td-rename-save');
+    if (btn) { btn.disabled = true; btn.textContent = '保存中…'; }
+    try {
+      if (state.params.dataFile === MANUAL_KEY) {
+        let hit = 0;
+        state.matches.forEach((m) => {
+          if (m.home === old) { m.home = name; hit += 1; }
+          if (m.away === old) { m.away = name; hit += 1; }
+        });
+        if (!hit) throw new Error('录入列表里没有「' + old + '」的比赛');
+        saveManual();
+        renderManual();
+        paintDatasetMeta(MANUAL_KEY);
+        if (state.tab === 'data') renderManualData($('#view-data'));
+      } else {
+        await api('/api/team/rename', {
+          dataFile: state.params.dataFile, old: old, new: name,
+        });
+        await refreshDatasets();
+      }
+      const p = state.params;
+      if (p.home === old) { p.home = name; const h = $('#homeInput'); if (h) h.value = name; }
+      if (p.away === old) { p.away = name; const a = $('#awayInput'); if (a) a.value = name; }
+      toast('已改名为「' + name + '」（原「' + old + '」）');
+      state.pending = false;
+      runAnalysis();
+      openTeam(name);
+    } catch (e) {
+      if (btn) { btn.disabled = false; btn.textContent = '保存'; }
+      toast(e.message, true);
+    }
+  }
+
+  async function saveTeamLeague(league) {
+    const t = teamDetail;
+    if (!t) return;
+    try {
+      await api('/api/team/league', { team: t.team, league: league });
+      toast(league
+        ? '已把「' + t.team + '」分配到「' + league + '」'
+        : '已取消「' + t.team + '」的联赛归属');
+      state.pending = false;
+      runAnalysis();
+      openTeam(t.team);
+    } catch (e) {
+      toast(e.message, true);
+      openTeam(t.team);          // 失败时重新拉取，把下拉还原
+    }
+  }
+
+  // ---------------------------------------------------------------- 设为对阵
+  function setFixtureTeam(team, role) {
+    if (!team) return;
+    const p = state.params;
+    const other = (cur, t) => (cur && cur !== t ? cur : (state.teams.find((x) => x !== t) || ''));
+    if (role === 'home') {
+      p.home = team;
+      p.away = other(p.away, team);
+    } else {
+      p.away = team;
+      p.home = other(p.home, team);
+    }
+    const h = $('#homeInput'), a = $('#awayInput');
+    if (h) h.value = p.home;
+    if (a) a.value = p.away;
+    closeTeam();
+    switchTab('analysis');
+    state.pending = false;
+    runAnalysis();
+  }
+
+  // ---------------------------------------------------------------- 改比赛
+  function flipHt(ht) {
+    const p = String(ht || '').split('-');
+    return p.length === 2 ? p[1] + '-' + p[0] : '';
+  }
+
+  function cancelMatchEdit(i) {
+    const row = $('#teamModalBody .td-fr.is-editing[data-i="' + i + '"]');
+    if (row && teamDetail && teamDetail.recent[i]) {
+      row.outerHTML = tdFrHtml(teamDetail.recent[i], i);
+    }
+  }
+
+  function startMatchEdit(i) {
+    if (!teamDetail || !teamDetail.recent || !teamDetail.recent[i]) return;
+    $$('#teamModalBody .td-fr.is-editing').forEach((row) => {
+      const k = Number(row.dataset.i);
+      if (k !== i) cancelMatchEdit(k);
+    });
+    const row = $('#teamModalBody .td-fr[data-i="' + i + '"]');
+    if (!row) return;
+    row.outerHTML = tdFrForm(teamDetail.recent[i], i);
+    const opp = $('#teamModalBody .td-fr.is-editing[data-i="' + i + '"] .td-me-opp');
+    if (opp) opp.focus();
+  }
+
+  async function saveMatchEdit(i) {
+    const t = teamDetail;
+    const r = t && t.recent && t.recent[i];
+    if (!r) return;
+    const box = $('#teamModalBody .td-fr.is-editing[data-i="' + i + '"]');
+    if (!box) return;
+    const date = normDate(box.querySelector('.td-me-date').value);
+    const venue = box.querySelector('.td-me-venue').value === 'A' ? 'A' : 'H';
+    const opp = box.querySelector('.td-me-opp').value.trim();
+    const gf = parseInt(box.querySelector('.td-me-gf').value, 10);
+    const ga = parseInt(box.querySelector('.td-me-ga').value, 10);
+    const hth = box.querySelector('.td-me-hth').value.trim();
+    const hta = box.querySelector('.td-me-hta').value.trim();
+    if (!date) { toast('日期不对，要 YYYY-MM-DD', true); return; }
+    if (!opp) { toast('对手不能为空', true); return; }
+    if (opp === t.team) { toast('对手不能是本队', true); return; }
+    if (!(gf >= 0 && gf <= 30) || !(ga >= 0 && ga <= 30)) {
+      toast('比分要在 0~30 之间', true);
+      return;
+    }
+    let ht = '';
+    if (hth !== '' || hta !== '') {
+      const a = parseInt(hth, 10);
+      const b = parseInt(hta, 10);
+      if (!(a >= 0 && a <= 30) || !(b >= 0 && b <= 30)) {
+        toast('半场比分两个数字都要填，0~30 之间', true);
+        return;
+      }
+      if (a > gf || b > ga) { toast('半场比分不能大于全场比分', true); return; }
+      ht = a + '-' + b;
+    }
+    const oldM = r.venue === 'H'
+      ? { date: r.date, home: t.team, away: r.opp, hg: r.gf, ag: r.ga, ht: r.ht || '' }
+      : { date: r.date, home: r.opp, away: t.team, hg: r.ga, ag: r.gf, ht: flipHt(r.ht) };
+    const newM = venue === 'H'
+      ? { date: date, home: t.team, away: opp, hg: gf, ag: ga, ht: ht }
+      : { date: date, home: opp, away: t.team, hg: ga, ag: gf, ht: ht ? flipHt(ht) : '' };
+    const same = oldM.date === newM.date && oldM.home === newM.home &&
+      oldM.away === newM.away && oldM.hg === newM.hg && oldM.ag === newM.ag &&
+      String(oldM.ht || '') === String(newM.ht || '');
+    if (same) { cancelMatchEdit(i); return; }
+    try {
+      if (state.params.dataFile === MANUAL_KEY) {
+        const k = state.matches.findIndex((m) =>
+          String(m.date) === oldM.date && m.home === oldM.home && m.away === oldM.away &&
+          Number(m.hg) === oldM.hg && Number(m.ag) === oldM.ag);
+        if (k < 0) throw new Error('在录入列表里找不到这场，可能已经被改过');
+        state.matches[k] = Object.assign({}, state.matches[k], newM);
+        saveManual();
+        renderManual();
+        paintDatasetMeta(MANUAL_KEY);
+        if (state.tab === 'data') renderManualData($('#view-data'));
+        toast('已修改这场（本地录入）');
+      } else {
+        await api('/api/team/match', {
+          dataFile: state.params.dataFile, old: oldM, new: newM,
+        });
+        refreshDatasets();
+        toast('已修改这场，原文件已备份');
+      }
+      runAnalysis();
+      openTeam(t.team);
+    } catch (e) {
+      toast(e.message, true);
+    }
+  }
+
+  // ---------------------------------------------------------------- 补录比赛（以本队为中心）
+  function tdFrAddForm() {
+    return '<div class="td-fr is-adding">' +
+      '<input class="td-me-date" type="date" value="' + todayISO() + '" title="日期">' +
+      '<select class="td-me-venue" title="本队主/客">' +
+        '<option value="H">主</option><option value="A">客</option></select>' +
+      '<input class="td-me-opp" list="teamOptions" maxlength="24" spellcheck="false" ' +
+        'placeholder="对手（可输入新队名）">' +
+      '<span class="td-me-score" title="本队进球 - 对方进球">' +
+        '<input class="td-me-gf" type="number" min="0" max="30" placeholder="?">' +
+        '<span>-</span>' +
+        '<input class="td-me-ga" type="number" min="0" max="30" placeholder="?">' +
+      '</span>' +
+      '<span class="td-me-ht" title="半场比分（可选）：本队 - 对方">半 ' +
+        '<input class="td-me-hth" type="number" min="0" max="30" placeholder="—">' +
+        '<span>-</span>' +
+        '<input class="td-me-hta" type="number" min="0" max="30" placeholder="—">' +
+      '</span>' +
+      '<span class="td-me-actions">' +
+        '<button class="td-me-save" data-add="1">保存</button>' +
+        '<button class="td-me-cancel" data-add="1">取消</button>' +
+      '</span>' +
+    '</div>';
+  }
+
+  function startMatchAdd() {
+    if (!teamDetail) return;
+    $$('#teamModalBody .td-fr.is-editing').forEach((row) => cancelMatchEdit(Number(row.dataset.i)));
+    const list = $('#teamModalBody .td-form');
+    if (!list) return;
+    let box = list.querySelector('.td-fr.is-adding');
+    if (!box) {
+      list.insertAdjacentHTML('beforeend', tdFrAddForm());
+      box = list.querySelector('.td-fr.is-adding');
+    }
+    const opp = box && box.querySelector('.td-me-opp');
+    if (opp) opp.focus();
+  }
+
+  function cancelMatchAdd() {
+    const box = $('#teamModalBody .td-fr.is-adding');
+    if (box) box.remove();
+  }
+
+  async function saveMatchAdd() {
+    const t = teamDetail;
+    const box = $('#teamModalBody .td-fr.is-adding');
+    if (!t || !box) return;
+    const date = normDate(box.querySelector('.td-me-date').value);
+    const venue = box.querySelector('.td-me-venue').value === 'A' ? 'A' : 'H';
+    const opp = box.querySelector('.td-me-opp').value.trim();
+    const gf = parseInt(box.querySelector('.td-me-gf').value, 10);
+    const ga = parseInt(box.querySelector('.td-me-ga').value, 10);
+    const hth = box.querySelector('.td-me-hth').value.trim();
+    const hta = box.querySelector('.td-me-hta').value.trim();
+    if (!date) { toast('日期不对，要 YYYY-MM-DD', true); return; }
+    if (!opp) { toast('对手不能为空', true); return; }
+    if (opp === t.team) { toast('对手不能是本队', true); return; }
+    if (!(gf >= 0 && gf <= 30) || !(ga >= 0 && ga <= 30)) {
+      toast('比分要在 0~30 之间', true);
+      return;
+    }
+    let ht = '';
+    if (hth !== '' || hta !== '') {
+      const a = parseInt(hth, 10);
+      const b = parseInt(hta, 10);
+      if (!(a >= 0 && a <= 30) || !(b >= 0 && b <= 30)) {
+        toast('半场比分两个数字都要填，0~30 之间', true);
+        return;
+      }
+      if (a > gf || b > ga) { toast('半场比分不能大于全场比分', true); return; }
+      ht = a + '-' + b;
+    }
+    const m = venue === 'H'
+      ? { date: date, home: t.team, away: opp, hg: gf, ag: ga, ht: ht }
+      : { date: date, home: opp, away: t.team, hg: ga, ag: gf, ht: ht ? flipHt(ht) : '' };
+    const btn = box.querySelector('.td-me-save');
+    if (btn) { btn.disabled = true; btn.textContent = '保存中…'; }
+    try {
+      if (state.params.dataFile === MANUAL_KEY) {
+        const dup = state.matches.some((x) => String(x.date) === m.date && x.home === m.home &&
+          x.away === m.away && Number(x.hg) === m.hg && Number(x.ag) === m.ag);
+        if (dup) throw new Error('这场已经在录入列表里了');
+        state.matches.push(m);
+        saveManual();
+        renderManual();
+        paintDatasetMeta(MANUAL_KEY);
+        if (state.tab === 'data') renderManualData($('#view-data'));
+        toast('已补录：' + m.date + ' ' + m.home + ' ' + m.hg + '-' + m.ag + ' ' + m.away + '（本地录入）');
+      } else {
+        await api('/api/match/add', {
+          dataFile: state.params.dataFile, date: m.date, home: m.home, away: m.away,
+          hg: m.hg, ag: m.ag, ht: m.ht || '',
+        });
+        refreshDatasets();
+        toast('已补录：' + m.date + ' ' + m.home + ' ' + m.hg + '-' + m.ag + ' ' + m.away + '，原文件已备份');
+      }
+      runAnalysis();
+      openTeam(t.team).then(startMatchAdd);   // 刷新球队卡，并继续展开一个空表单方便连录
+    } catch (e) {
+      if (btn) { btn.disabled = false; btn.textContent = '保存'; }
+      toast(e.message, true);
+    }
+  }
+
+  // ---------------------------------------------------------------- 相似队名合并
+  function hintKey(a, b) {
+    return [a, b].sort().join('|');
+  }
+
+  function ignoreHint(a, b) {
+    state.hintHidden[hintKey(a, b)] = 1;
+    renderNameNotice(state.result && state.result.meta);
+  }
+
+  function renderNameNotice(meta) {
+    const box = $('#nameNotice');
+    if (!box) return;
+    const hints = ((meta && meta.nameHints) || [])
+      .filter((h) => !state.hintHidden[hintKey(h.a, h.b)]);
+    if (!hints.length) {
+      box.hidden = true;
+      box.innerHTML = '';
+      return;
+    }
+    box.hidden = false;
+    box.innerHTML =
+      '<div class="mn-head"><span class="mn-ico">!</span>' +
+        '<span>发现 <b>' + hints.length + '</b> 组疑似队名写错/重复（只是提醒，不会自动合并）：</span>' +
+        '<button class="mn-all" data-mn-all="1">全部忽略</button></div>' +
+      '<div class="mn-list">' + hints.map((h) =>
+        '<div class="mn-pair">' +
+          '<span class="mn-name">' + esc(h.a) + '</span>' +
+          '<span class="mn-vs">↔</span>' +
+          '<span class="mn-name">' + esc(h.b) + '</span>' +
+          '<span class="mn-meta">' + h.aGames + ' 场 / ' + h.bGames + ' 场 · ' +
+            esc(h.reason) + '</span>' +
+          '<span class="mn-acts">' +
+            '<button class="mn-merge" data-keep="' + esc(h.a) + '" data-drop="' + esc(h.b) + '" ' +
+              'title="把「' + esc(h.b) + '」并入「' + esc(h.a) + '」">保留 ' + esc(h.a) + '</button>' +
+            '<button class="mn-merge" data-keep="' + esc(h.b) + '" data-drop="' + esc(h.a) + '" ' +
+              'title="把「' + esc(h.a) + '」并入「' + esc(h.b) + '」">保留 ' + esc(h.b) + '</button>' +
+            '<button class="mn-skip" data-a="' + esc(h.a) + '" data-b="' + esc(h.b) + '">忽略</button>' +
+          '</span>' +
+        '</div>').join('') +
+      '</div>';
+  }
+
+  async function mergeTeams(keep, drop) {
+    if (!keep || !drop || keep === drop) return;
+    const ok = window.confirm(
+      '把「' + drop + '」的全部比赛并入「' + keep + '」？\n\n' +
+      '· 合并后「' + drop + '」会从当前数据源里消失；\n' +
+      '· 若两支队的比赛互相对上，那几场脏数据会被去掉；\n' +
+      '· CSV 数据源会先自动备份，再改写。');
+    if (!ok) return;
+    try {
+      let removed = 0;
+      if (state.params.dataFile === MANUAL_KEY) {
+        const next = [];
+        let hit = 0;
+        state.matches.forEach((m) => {
+          if (m.home === drop) hit += 1;
+          if (m.away === drop) hit += 1;
+          const home = m.home === drop ? keep : m.home;
+          const away = m.away === drop ? keep : m.away;
+          if (home === away) { removed += 1; return; }
+          next.push({ date: m.date, home: home, away: away, hg: m.hg, ag: m.ag, ht: m.ht || '' });
+        });
+        if (!hit) throw new Error('录入列表里没有「' + drop + '」的比赛');
+        if (next.length < 10) {
+          throw new Error('合并后只剩 ' + next.length + ' 场，不够建模（至少 10 场）');
+        }
+        state.matches = next;
+        saveManual();
+        renderManual();
+        paintDatasetMeta(MANUAL_KEY);
+        if (state.tab === 'data') renderManualData($('#view-data'));
+      } else {
+        const r = await api('/api/team/merge', {
+          dataFile: state.params.dataFile, keep: keep, drop: drop,
+        });
+        removed = r.removed || 0;
+        refreshDatasets();
+      }
+      toast('已合并「' + drop + '」→「' + keep + '」' +
+        (removed ? '，去掉 ' + removed + ' 场自己打自己的脏数据' : ''));
+      runAnalysis();
+      if (teamDetail) openTeam(keep);
+    } catch (e) {
+      toast(e.message, true);
+    }
+  }
+
+  // ---------------------------------------------------------------- 数据页
+  function renderManualData(el) {
+    const ms = state.matches;
+    if (!ms.length) {
+      el.innerHTML = '<div class="empty"><span class="big">✎</span>' +
+        '<div>还没有录入对阵</div>' +
+        '<div style="font-size:12px">在左侧「录入对阵」里粘贴比赛，每行一场</div></div>';
+      return;
+    }
+    const sorted = ms.slice().sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : 0));
+    const htN = ms.filter((m) => m.ht).length;
+    const rows = sorted.slice(-80).reverse().map((m) => {
+      const res = m.hg > m.ag
+        ? '<span style="color:var(--green-2)">主胜</span>'
+        : m.hg === m.ag ? '<span style="color:var(--text-3)">平</span>'
+          : '<span style="color:var(--blue-2)">客胜</span>';
+      return '<tr><td class="mono dim">' + esc(m.date) + '</td>' +
+        '<td class="strong">' + esc(m.home) + '</td>' +
+        '<td class="mono" style="text-align:center">' + m.hg + ' - ' + m.ag + '</td>' +
+        '<td class="strong">' + esc(m.away) + '</td>' +
+        '<td class="mono dim" style="text-align:center">' + (m.ht ? esc(m.ht) : '—') + '</td>' +
+        '<td>' + res + '</td></tr>';
+    }).join('');
+    el.innerHTML = '<div class="kpis span-12" style="margin-bottom:14px">' +
+      '<div class="kpi"><div class="k">录入场次</div><div class="v">' + ms.length +
+        '</div><div class="s">存在浏览器本地</div></div>' +
+      '<div class="kpi"><div class="k">球队数</div><div class="v">' + manualTeamCount() +
+        '</div><div class="s">从比赛自动统计</div></div>' +
+      '<div class="kpi green"><div class="k">日期范围</div><div class="v" style="font-size:13px">' +
+        esc(sorted[0].date) + '</div><div class="s">→ ' + esc(sorted[sorted.length - 1].date) + '</div></div>' +
+      '<div class="kpi gold"><div class="k">半衰期</div><div class="v">' + state.params.halfLife +
+        ' 天</div><div class="s">越近权重越高</div></div>' +
+      '</div>' +
+      card('录入的比分', '按时间倒序 · 最近 ' + Math.min(ms.length, 80) + ' 场' +
+        (htN ? ' · ' + htN + ' 场带半场比分' : ' · 半场比分可选'),
+        '<div class="table-wrap"><table class="data">' +
+        '<thead><tr><th>日期</th><th>主队</th><th style="text-align:center">比分</th><th>客队</th>' +
+        '<th style="text-align:center">半场</th><th>结果</th></tr></thead>' +
+        '<tbody>' + rows + '</tbody></table></div>', 'span-12');
+  }
+
+  async function renderData(force) {
+    const key = state.params.dataFile;
+    const el = $('#view-data');
+    if (key === MANUAL_KEY) {
+      renderManualData(el);
+      return;
+    }
+    if (!force && state.dataKey === key && state.dataHtml) return;
+    el.innerHTML = '<div class="skeleton" style="height:220px"></div>';
+    try {
+      const [pv, hp] = await Promise.all([
+        api('/api/preview?file=' + encodeURIComponent(key)),
+        api('/api/health?file=' + encodeURIComponent(key)),
+      ]);
+      const rows = pv.rows.map((r) => {
+        const res = r.hg > r.ag
+          ? '<span style="color:var(--green-2)">主胜</span>'
+          : r.hg === r.ag ? '<span style="color:var(--text-3)">平</span>'
+            : '<span style="color:var(--blue-2)">客胜</span>';
+        return '<tr><td class="mono dim">' + r.date + '</td>' +
+          '<td class="strong">' + esc(r.home) + '</td>' +
+          '<td class="mono" style="text-align:center">' + r.hg + ' - ' + r.ag + '</td>' +
+          '<td class="strong">' + esc(r.away) + '</td>' +
+          '<td class="mono dim" style="text-align:center">' + (r.ht ? esc(r.ht) : '—') + '</td>' +
+          '<td>' + res + '</td></tr>';
+      }).join('');
+
+      // ---- 数据体检：致命问题（红）与提示信息（金）分开列 ----
+      const issues = [];
+      if (hp.dups) {
+        issues.push(['red', '重复场', '有 ' + hp.dups + ' 场日期、对阵、比分完全相同的记录']);
+      }
+      hp.conflicts.forEach((c) => {
+        issues.push(['red', '疑似误录', c.date + ' ' + esc(c.home) + ' vs ' + esc(c.away) +
+          ' 同一天录了两个比分（' + c.a + ' / ' + c.b + '）']);
+      });
+      hp.future.forEach((f) => {
+        issues.push(['gold', '未来日期', f.date + ' ' + esc(f.home) + ' vs ' + esc(f.away) +
+          '（' + f.score + '）还没到比赛日']);
+      });
+      hp.abnormal.forEach((a) => {
+        issues.push(['gold', '异常比分', a.date + ' ' + esc(a.home) + ' vs ' + esc(a.away) +
+          ' · ' + a.score + '，单队进球异常偏高']);
+      });
+      hp.nearNames.forEach((n) => {
+        issues.push(['gold', '疑似同队', esc(n.a) + '（' + n.aGames + ' 场）与 ' + esc(n.b) +
+          '（' + n.bGames + ' 场）' + esc(n.reason) + ' · 打开球队卡可合并']);
+      });
+      const health = (issues.length
+        ? '<div class="health-list">' + issues.map((it) =>
+            '<div class="health-row"><span class="pill ' + it[0] + '">' + it[1] + '</span>' +
+            '<span>' + it[2] + '</span></div>').join('') + '</div>'
+        : '<div class="health-ok">✓ 没有发现重复、冲突或异常记录</div>') +
+        '<p class="card-note" style="margin:10px 0 0">' +
+        (hp.sparse.n
+          ? '样本提示：' + hp.sparse.n + ' / ' + hp.sparse.total + ' 支球队不足 ' +
+            hp.sparse.threshold + ' 场，模型对它们的估计会向联赛平均收缩。'
+          : '每支球队样本都在 ' + hp.sparse.threshold + ' 场以上，模型估计比较稳定。') +
+        '</p>';
+
+      const bk = hp.backups;
+      const backups = '<div class="health-row"><span class="pill">已存</span>' +
+        '<span>' + (bk.count
+          ? '<b>' + bk.count + '</b> 份自动备份 · ' + bk.mb + ' MB · 最早 ' + bk.oldest +
+            ' · 最新 ' + bk.latest
+          : '还没有备份（每次写库前会自动备份一份）') + '</span>' +
+        (bk.count > 12
+          ? '<button class="btn mini" id="bakClean" style="margin-left:auto">归档旧备份</button>'
+          : '') + '</div>' +
+        '<p class="card-note" style="margin:10px 0 0">备份保存在「数据」目录；' +
+        '归档只保留最近 12 份，其余移入回收站（可找回）。</p>';
+
+      el.innerHTML = '<div class="kpis span-12" style="margin-bottom:14px">' +
+        '<div class="kpi"><div class="k">总场次</div><div class="v">' + pv.total +
+          '</div><div class="s">' + esc(pv.file) + '</div></div>' +
+        '<div class="kpi"><div class="k">球队数</div><div class="v">' + hp.teams +
+          '</div><div class="s">' + hp.from + ' → ' + hp.to + '</div></div>' +
+        '<div class="kpi green"><div class="k">半场覆盖</div><div class="v">' +
+          Math.round(hp.ht.pct * 100) + '%</div><div class="s">' + hp.ht.n +
+          ' 场带半场比分</div></div>' +
+        '<div class="kpi gold"><div class="k">样本薄的球队</div><div class="v">' + hp.sparse.n +
+          '</div><div class="s">不足 ' + hp.sparse.threshold + ' 场 · 共 ' + hp.sparse.total +
+          ' 队</div></div>' +
+        '</div>' +
+        card('数据体检', '录入质量自动检查', health, 'span-6') +
+        card('备份与维护', '每次写库前自动备份', backups, 'span-6') +
+        card('最近 ' + pv.rows.length + ' 场比分', '按时间倒序',
+          '<div class="table-wrap"><table class="data">' +
+          '<thead><tr><th>日期</th><th>主队</th><th style="text-align:center">比分</th><th>客队</th>' +
+          '<th style="text-align:center">半场</th><th>结果</th></tr></thead>' +
+          '<tbody>' + rows + '</tbody></table></div>', 'span-12');
+      state.dataHtml = el.innerHTML;
+      state.dataKey = key;
+    } catch (e) {
+      el.innerHTML = '<div class="error-box">' + esc(e.message) + '</div>';
+    }
+  }
+
+  // 旧备份归档：只留最近 12 份，其余移入回收站（不删除，可恢复）
+  async function archiveBackups() {
+    if (!confirm('只保留最近 12 份备份，其余移入「数据/回收站」（可找回）。继续？')) return;
+    try {
+      const r = await api('/api/health/cleanup', { keep: 12 });
+      toast(r.moved
+        ? '已归档 ' + r.moved + ' 份旧备份 → ' + r.dir + '（保留最近 ' + r.kept + ' 份）'
+        : '备份不多（' + r.kept + ' 份），不需要归档');
+      renderData(true);
+    } catch (e) {
+      toast('归档失败：' + e.message, true);
+    }
+  }
+
+  // ---------------------------------------------------------------- 回测
+  function renderBacktestShell() {
+    const el = $('#view-backtest');
+    el.innerHTML =
+      '<div class="toolbar">' +
+        '<div class="field"><label>起始日期（留空 = 最后 1/4 场）</label>' +
+          '<input id="btStart" placeholder="YYYY-MM-DD" style="width:150px"></div>' +
+        '<div class="field"><label>回测场次上限</label>' +
+          '<input id="btMax" type="number" min="10" max="300" step="10" value="50" style="width:100px"></div>' +
+        '<button class="btn" id="btRun">开始回测</button>' +
+        '<span class="card-note" style="margin-left:auto">逐场只用「该场之前」的数据重训，无未来信息泄漏</span>' +
+      '</div>' +
+      '<div id="btBody"><div class="empty"><span class="big">↻</span>' +
+        '<div>点击「开始回测」验证模型是否有预测能力</div>' +
+        '<div style="font-size:11.5px">场次越多耗时越长，建议先跑 50 场</div></div></div>';
+
+    $('#btRun').addEventListener('click', runBacktest);
+  }
+
+  async function runBacktest() {
+    if (state.params.dataFile === MANUAL_KEY && state.matches.length < 30) {
+      toast('回测至少需要 30 场（现在 ' + state.matches.length + ' 场）', true);
+      return;
+    }
+    const btn = $('#btRun');
+    const body = $('#btBody');
+    const start = $('#btStart').value.trim();
+    const maxTests = parseInt($('#btMax').value, 10) || 50;
+    btn.disabled = true;
+    btn.textContent = '回测中…';
+    body.innerHTML = '<div class="empty"><span class="big">◌</span><div>正在逐场重新训练模型，请稍候…</div></div>';
+    try {
+      const r = await api('/api/backtest', {
+        dataFile: state.params.dataFile,
+        matches: state.params.dataFile === MANUAL_KEY ? state.matches : undefined,
+        halfLife: state.params.halfLife,
+        ridge: state.params.ridge,
+        maxTests: maxTests,
+        start: start || null,
+      });
+      renderBacktest(r);
+      toast('回测完成：' + r.n + ' 场，耗时 ' + (r.elapsedMs / 1000).toFixed(1) + ' 秒');
+    } catch (e) {
+      body.innerHTML = '<div class="error-box">' + esc(e.message) + '</div>';
+      toast(e.message, true);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = '开始回测';
+    }
+  }
+
+  function renderBacktest(r) {
+    const imp = r.improvement * 100;
+    const metrics = '<div class="metric-grid">' +
+      '<div class="metric ' + (r.acc1x2 >= 0.5 ? 'good' : 'warn') + '">' +
+        '<div class="k">1X2 命中率</div><div class="v">' + pct(r.acc1x2) + '</div>' +
+        '<div class="s">随机基线约 33%</div></div>' +
+      '<div class="metric ' + (imp > 0 ? 'good' : 'bad') + '">' +
+        '<div class="k">对数损失</div><div class="v">' + r.ll1x2.toFixed(4) + '</div>' +
+        '<div class="s">基准 ' + r.llBase.toFixed(4) + ' · 改善 ' + signed(imp, 1) + '%</div></div>' +
+      '<div class="metric ' + (r.accOU >= 0.5 ? 'good' : 'warn') + '">' +
+        '<div class="k">进球方向命中率</div><div class="v">' + pct(r.accOU) + '</div>' +
+        '<div class="s">总进球 ≥3 还是 ≤2 球</div></div>' +
+      '<div class="metric"><div class="k">比分 Top1 命中</div><div class="v">' + pct(r.accScore1) +
+        '</div><div class="s">永远猜 1-1 约 ' + pct(r.score11Base) + '</div></div>' +
+      '<div class="metric"><div class="k">比分 Top3 命中</div><div class="v">' + pct(r.accScore3) +
+        '</div><div class="s">真实比分落在模型前三</div></div>' +
+      '<div class="metric"><div class="k">BTTS 命中</div><div class="v">' + pct(r.accBtts) +
+        '</div><div class="s">双方是否都进球</div></div>' +
+      '<div class="metric ' + (r.accHcap >= 0.5 ? 'good' : 'warn') + '">' +
+        '<div class="k">让球方向命中</div><div class="v">' + pct(r.accHcap) +
+        '</div><div class="s">按模型推荐整数线</div></div>' +
+      '<div class="metric"><div class="k">Brier 分数</div><div class="v">' + r.brier1x2.toFixed(4) +
+        '</div><div class="s">越小越好</div></div>' +
+      '<div class="metric"><div class="k">测试场次</div><div class="v">' + r.n +
+        '</div><div class="s">' + r.startDate + ' → ' + r.endDate + '</div></div>' +
+      '<div class="metric"><div class="k">耗时</div><div class="v">' + (r.elapsedMs / 1000).toFixed(1) +
+        's</div><div class="s">含逐场重训</div></div>' +
+    '</div>';
+
+    const calib = r.calibration.map((c) =>
+      '<tr><td class="mono">' + c.label + '</td>' +
+        '<td class="mono">' + c.n + '</td>' +
+        '<td class="mono strong">' + (c.actual == null ? '—' : pct(c.actual)) + '</td>' +
+        '<td class="mono">' + (c.predicted == null ? '—' : pct(c.predicted)) + '</td>' +
+        '<td class="' + (c.actual == null ? 'dim' : Math.abs(c.actual - c.predicted) < 0.08 ? 'pos' : 'neg') + '">' +
+          (c.actual == null ? '—' : Math.abs(c.actual - c.predicted) < 0.08 ? '吻合' : '偏差') + '</td>' +
+      '</tr>').join('');
+
+    const label = ['主胜', '平局', '客胜'];
+    const expNames = Object.keys((r.experts && r.experts.markets) || {})
+      .filter((k) => r.experts.markets[k] === 'expert')
+      .map((k) => EXP_LABELS[k] || k);
+    const expNote = (r.experts && r.experts.applied)
+      ? '<p class="card-note" style="margin:-2px 0 12px">市场专家：' +
+        (expNames.length ? '已启用 ' + expNames.join('、') : '全部保持矩阵') +
+        ' · 默认回测区间与专家验证期对齐（样本外）；把起始日期改早可能偏乐观</p>'
+      : '';
+    const rows = r.records.map((x) => {
+      const hit = x.pick === x.actual;
+      const pick = label[x.pick] + ' ' + pct(x.probs[x.pick]);
+      return '<tr>' +
+        '<td class="mono dim">' + x.date + '</td>' +
+        '<td class="strong">' + esc(x.home) + ' vs ' + esc(x.away) + '</td>' +
+        '<td class="mono strong" style="text-align:center">' + x.score + '</td>' +
+        '<td class="mono ' + (x.hitScore1 ? 'hit' : 'dim') + '">' + (x.pickScore || '—') +
+          (x.hitScore1 ? ' ✓' : '') + '</td>' +
+        '<td class="mono">' + pick + '</td>' +
+        '<td class="mono dim">' + pct(x.probs[0], 0) + ' / ' + pct(x.probs[1], 0) + ' / ' + pct(x.probs[2], 0) + '</td>' +
+        '<td class="' + (hit ? 'hit' : 'miss') + '">' + (hit ? '✓ 命中' : '✗ 未中') + '</td>' +
+      '</tr>';
+    }).join('');
+
+    $('#btBody').innerHTML = metrics + expNote +
+      card('概率校准表', '预测主胜概率 vs 实际主胜率', '<div class="table-wrap"><table class="data">' +
+        '<thead><tr><th>预测区间</th><th>场次</th><th>实际主胜率</th><th>平均预测</th><th>评价</th></tr></thead>' +
+        '<tbody>' + calib + '</tbody></table></div>' +
+        '<p class="card-note" style="margin:12px 0 0">两列越接近说明概率越可信；' +
+        '仅几十场时波动很大，上百场后才有参考价值。</p>', 'span-12') +
+      card('逐场明细', '最近在前', '<div class="table-wrap"><table class="data">' +
+        '<thead><tr><th>日期</th><th>对阵</th><th style="text-align:center">比分</th>' +
+        '<th style="text-align:center">比分首选</th><th>模型首选</th><th>概率分布</th><th>结果</th></tr></thead>' +
+        '<tbody>' + rows + '</tbody></table></div>', 'span-12');
+  }
+
+  // ---------------------------------------------------------------- 上传
+  async function uploadFile(file) {
+    if (!file) return;
+    if (!/\.(csv|json|txt)$/i.test(file.name)) {
+      toast('只支持 CSV / JSON / TXT，Excel 请先「另存为 CSV」', true);
+      return;
+    }
+    const buf = await file.arrayBuffer();
+    let bin = '';
+    const bytes = new Uint8Array(buf);
+    const chunk = 0x8000;
+    for (let i = 0; i < bytes.length; i += chunk) {
+      bin += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
+    }
+    const b64 = btoa(bin);
+    try {
+      const res = await api('/api/upload', { name: file.name, data: b64 });
+      if (!res.added) {
+        toast('已解析 ' + res.imported + ' 场，但都和数据库里的重复，没有新增');
+        return;
+      }
+      const bits = ['已并入数据库：新增 ' + res.added + ' 场'];
+      if (res.dup) bits.push('跳过重复 ' + res.dup + ' 场');
+      if (res.normalized) bits.push('已自动拆分比分层');
+      toast(bits.join('，'));
+      const boot2 = await api('/api/bootstrap');
+      state.datasets = boot2.datasets || [];
+      state.params.dataFile = res.dataset ? res.dataset.file : state.params.dataFile;
+      state.params.home = '';
+      state.params.away = '';
+      fillDatasetSelect();
+      $('#datasetSelect').value = state.params.dataFile;
+      await runAnalysis();
+      if (state.tab === 'data') renderData(true);
+    } catch (e) {
+      toast('导入失败：' + e.message, true);
+    }
+  }
+
+  // ---------------------------------------------------------------- 添加球队
+  // 本队固定，每行一场：日期 + 主/客 + 对手 + 本队/对手进球 + 半场（可选）
+  function taRowHtml() {
+    return '<div class="ta-row">' +
+      '<div class="ta-line">' +
+        '<input class="ta-date" value="' + todayISO() + '" placeholder="YYYY-MM-DD" maxlength="10" title="比赛日期（留空用今天）">' +
+        '<select class="ta-venue" title="本队是主是客"><option value="H">主场</option><option value="A">客场</option></select>' +
+        '<button class="ta-del" type="button" title="删掉这场">×</button>' +
+      '</div>' +
+      '<div class="ta-line">' +
+        '<input class="ta-opp" list="teamOptions" placeholder="对手" maxlength="24" spellcheck="false" autocomplete="off">' +
+      '</div>' +
+      '<div class="ta-line">' +
+        '<span class="ta-lab">比分</span>' +
+        '<input class="ta-gf" type="number" min="0" max="30" inputmode="numeric" placeholder="本队" title="本队进球">' +
+        '<span class="ta-sep">:</span>' +
+        '<input class="ta-ga" type="number" min="0" max="30" inputmode="numeric" placeholder="对手" title="对手进球">' +
+        '<span class="ta-lab">半场</span>' +
+        '<input class="ta-ht" placeholder="可空" maxlength="5" title="半场比分，可选；按本队视角，如 1-0">' +
+      '</div>' +
+    '</div>';
+  }
+
+  function renderTaRows(n) {
+    const box = $('#teamAddRows');
+    if (!box) return;
+    box.innerHTML = '';
+    for (let i = 0; i < Math.max(1, n || 1); i++) box.insertAdjacentHTML('beforeend', taRowHtml());
+    updateTaHint();
+  }
+
+  function addTaRow() {
+    const box = $('#teamAddRows');
+    if (!box) return null;
+    box.insertAdjacentHTML('beforeend', taRowHtml());
+    updateTaHint();
+    return box.lastElementChild;
+  }
+
+  function updateTaHint() {
+    const el = $('#teamAddHint');
+    if (!el) return;
+    const name = ($('#teamAddName').value || '').trim();
+    const known = name && (state.teams || []).some((t) => t.toLowerCase() === name.toLowerCase());
+    el.textContent = name ? (known ? '已有球队 · 追加比赛' : '新球队 · 自动建模') : '写入数据库';
+  }
+
+  async function saveTeamAdd() {
+    const nameEl = $('#teamAddName');
+    const team = (nameEl.value || '').trim();
+    if (!team) { toast('先填球队名', true); nameEl.focus(); return; }
+    const rows = [];
+    const badRows = [];
+    $$('#teamAddRows .ta-row').forEach((row, i) => {
+      const opp = row.querySelector('.ta-opp').value.trim();
+      const gfRaw = row.querySelector('.ta-gf').value.trim();
+      const gaRaw = row.querySelector('.ta-ga').value.trim();
+      const htRaw = row.querySelector('.ta-ht').value.trim();
+      if (!opp && !gfRaw && !gaRaw && !htRaw) return;         // 整行空：忽略
+      const gf = parseInt(gfRaw, 10);
+      const ga = parseInt(gaRaw, 10);
+      const day = normDate(row.querySelector('.ta-date').value) || todayISO();
+      const venue = row.querySelector('.ta-venue').value === 'A' ? 'A' : 'H';
+      if (!opp || opp === team || !(gf >= 0 && gf <= 30) || !(ga >= 0 && ga <= 30)) {
+        badRows.push(i + 1);
+        return;
+      }
+      let ht = null;
+      if (htRaw) {
+        const mm = htRaw.match(/^(\d{1,2})\s*[-:：]\s*(\d{1,2})$/);
+        const h = mm ? parseInt(mm[1], 10) : -1;
+        const a = mm ? parseInt(mm[2], 10) : -1;
+        if (!mm || h > gf || a > ga) { badRows.push(i + 1); return; }
+        ht = h + '-' + a;
+      }
+      rows.push({ date: day, venue: venue, opp: opp, gf: gf, ga: ga, ht: ht });
+    });
+    if (!rows.length) { toast('每场至少要填对手和两队进球', true); return; }
+    if (badRows.length) {
+      toast('第 ' + badRows.join('、') + ' 行不完整（对手 / 比分 / 半场不对），先改一下', true);
+      return;
+    }
+    const btn = $('#teamAddSave');
+    btn.disabled = true;
+    try {
+      const r = await api('/api/team/add', { team: team, matches: rows });
+      const bits = ['已写入数据库：' + team + ' 新增 ' + r.added + ' 场'];
+      if (r.dup) bits.push('跳过重复 ' + r.dup + ' 场');
+      if (r.teamNew) bits.push('新球队已自动建模');
+      toast(bits.join('，'));
+      nameEl.value = '';
+      renderTaRows(1);
+      state.params.dataFile = r.dataset ? r.dataset.file : state.params.dataFile;
+      const boot2 = await api('/api/bootstrap');
+      state.datasets = boot2.datasets || [];
+      fillDatasetSelect();
+      $('#datasetSelect').value = state.params.dataFile;
+      await runAnalysis();
+      if (state.tab === 'data') renderData(true);
+    } catch (e) {
+      toast('保存失败：' + e.message, true);
+    } finally {
+      btn.disabled = false;
+    }
+  }
+
+  // ---------------------------------------------------------------- 事件
+  function bind() {
+    $('#datasetSelect').addEventListener('change', (e) => {
+      state.params.dataFile = e.target.value;
+      paintDatasetMeta(e.target.value);
+      // 不重置对阵：两队在新数据里都有就沿用，缺了后端会自动换
+      runAnalysis();
+      if (state.tab === 'data') renderData(true);
+    });
+    // ---- 球队搜索框 ----
+    ['home', 'away'].forEach((side) => {
+      const input = $('#' + side + 'Input');
+      const caret = $('#' + side + 'Caret');
+      const menu = $('#' + side + 'Menu');
+      input.addEventListener('focus', () => openMenu(side, ''));
+      input.addEventListener('input', () => openMenu(side, input.value));
+      input.addEventListener('blur', () => {
+        setTimeout(() => {
+          closeMenus();
+          const typed = input.value.trim();
+          if (typed === (state.params[side] || '')) return;
+          // 输了完整队名就直接认，否则恢复原值，避免输入框和实际对阵对不上
+          const hit = (state.teams || []).find((t) => t.toLowerCase() === typed.toLowerCase());
+          if (hit) chooseTeam(side, hit);
+          else input.value = state.params[side] || '';
+        }, 130);
+      });
+      input.addEventListener('keydown', (e) => {
+        if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+          if (!menu.classList.contains('open')) { openMenu(side, input.value); return; }
+          e.preventDefault();
+          const n = menuOptions(side).length;
+          if (!n) return;
+          const i = cursorIndex(side);
+          const next = e.key === 'ArrowDown' ? i + 1 : (i <= 0 ? n - 1 : i - 1);
+          highlightMenu(side, next);
+        } else if (e.key === 'Enter') {
+          e.preventDefault();
+          const i = cursorIndex(side);
+          const pick = menuOptions(side)[i >= 0 ? i : 0];
+          if (pick) chooseTeam(side, pick.dataset.team);
+        } else if (e.key === 'Escape') {
+          closeMenus();
+          input.blur();
+        }
+      });
+      caret.addEventListener('click', () => {
+        if (menu.classList.contains('open')) { closeMenus(); return; }
+        input.focus();
+        openMenu(side, '');
+      });
+      // 用 mousedown：比 blur 早，避免菜单先关掉点不到
+      menu.addEventListener('mousedown', (e) => {
+        const opt = e.target.closest('.team-option');
+        if (!opt) return;
+        e.preventDefault();
+        chooseTeam(opt.dataset.side, opt.dataset.team);
+      });
+    });
+
+    $('#swapBtn').addEventListener('click', () => {
+      const h = state.params.home;
+      state.params.home = state.params.away;
+      state.params.away = h;
+      const hi = $('#homeInput');
+      const ai = $('#awayInput');
+      const hv = hi.value;
+      hi.value = ai.value;
+      ai.value = hv;
+      renderAdj();
+      runAnalysis();
+    });
+
+    // ---- 添加球队：本队固定，一行一场比赛 ----
+    renderTaRows(1);
+    $('#teamAddRow').addEventListener('click', () => addTaRow());
+    $('#teamAddSave').addEventListener('click', saveTeamAdd);
+    $('#teamAddName').addEventListener('input', updateTaHint);
+    $('#teamAddName').addEventListener('keydown', (e) => {
+      if (e.key !== 'Enter') return;
+      e.preventDefault();
+      const first = $('#teamAddRows .ta-opp');
+      if (first) first.focus();
+      else addTaRow();
+    });
+    $('#teamAddRows').addEventListener('click', (e) => {
+      const del = e.target.closest('.ta-del');
+      if (!del) return;
+      del.closest('.ta-row').remove();
+      if (!$('#teamAddRows').children.length) addTaRow();
+      updateTaHint();
+    });
+    // 行内回车 = 整表存库（与补录表单一致）
+    $('#teamAddRows').addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') { e.preventDefault(); saveTeamAdd(); }
+    });
+
+    // ---- 赛前修正 ----
+    ['adjHomePresets', 'adjAwayPresets'].forEach((id) => {
+      $('#' + id).addEventListener('click', (e) => {
+        const btn = e.target.closest('.adj-preset');
+        if (!btn) return;
+        const a = adjSide(btn.dataset.side);
+        if (a.picks[btn.dataset.id]) delete a.picks[btn.dataset.id];
+        else a.picks[btn.dataset.id] = 1;
+        renderAdj();
+        schedule(120);
+      });
+    });
+    const adjSlider = (side, key, id) => {
+      $('#' + id).addEventListener('input', (e) => {
+        adjSide(side)[key] = parseFloat(e.target.value);
+        renderAdj();
+        schedule(150);
+      });
+    };
+    adjSlider('home', 'att', 'homeAtt');
+    adjSlider('home', 'def', 'homeDef');
+    adjSlider('away', 'att', 'awayAtt');
+    adjSlider('away', 'def', 'awayDef');
+    $('#adjHomeReset').addEventListener('click', () => { resetAdj('home'); schedule(120); });
+    $('#adjAwayReset').addEventListener('click', () => { resetAdj('away'); schedule(120); });
+
+    // ---- 实力榜：点表头换排序，点球队看详情 ----
+    $('#view-rank').addEventListener('click', (e) => {
+      const btn = e.target.closest('.sort-h');
+      if (btn) {
+        if (!state.result) return;
+        const key = btn.dataset.sort;
+        const s = state.rankSort;
+        if (s.key === key) {
+          s.desc = !s.desc;
+        } else {
+          const col = RANK_COLS.find((c) => c.key === key);
+          s.key = key;
+          s.desc = col ? col.desc : true;
+        }
+        renderRank(state.result.rank, state.result.meta);
+        return;
+      }
+      const clearBtn = e.target.closest('.rank-clear');
+      if (clearBtn) {
+        state.rankQuery = '';
+        const input = $('#rankSearch');
+        if (input) { input.value = ''; input.focus(); }
+        renderRankRows();
+        return;
+      }
+      const row = e.target.closest('.rank-row[data-team]');
+      if (row) openTeam(row.dataset.team);
+    });
+
+    // ---- 实力榜：搜索球队 ----
+    $('#view-rank').addEventListener('input', (e) => {
+      if (e.target.id !== 'rankSearch') return;
+      state.rankQuery = e.target.value;
+      renderRankRows();
+    });
+    $('#view-rank').addEventListener('keydown', (e) => {
+      if (e.target.id !== 'rankSearch') return;
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        const first = $('#rankList .rank-row[data-team]');
+        if (first) openTeam(first.dataset.team);
+      } else if (e.key === 'Escape') {
+        e.preventDefault();
+        if ($('#teamModal').classList.contains('show')) return;   // 弹窗开着时 Esc 只关弹窗
+        e.target.value = '';
+        state.rankQuery = '';
+        renderRankRows();
+      }
+    });
+
+    // ---- 实力榜：按联赛筛选 ----
+    $('#view-rank').addEventListener('change', (e) => {
+      if (e.target.id !== 'rankLeague') return;
+      state.rankLeague = e.target.value;
+      renderRankRows();
+    });
+
+    // ---- 首页：搜索对阵 / 未来两日对阵 / 录入 ----
+    $('#view-home').addEventListener('click', (e) => {
+      if (e.target.closest('#hhGo')) { homeAnalyze(); return; }
+      if (e.target.closest('#hhSwap')) {
+        const h = $('#hhHome').value;
+        $('#hhHome').value = $('#hhAway').value;
+        $('#hhAway').value = h;
+        return;
+      }
+      const btn = e.target.closest('[data-act]');
+      if (!btn) return;
+      const act = btn.dataset.act;
+      if (act === 'fx-analyze') homeAnalyze(btn.dataset.h, btn.dataset.a);
+      else if (act === 'fx-refetch') loadHomeFx();
+      else if (act === 'fx-save') saveFxManual();
+      else if (act === 'fx-del') deleteFxManual(btn.dataset.id);
+      else if (act === 'fx-score-edit') fxScoreEdit(btn.dataset.id);
+      else if (act === 'fx-score-save') saveFixtureScore(btn.dataset.id);
+      else if (act === 'go-standings') switchTab('standings');
+      else if (act === 'go-players') switchTab('players');
+      else if (act === 'pl-refresh') refreshPlayers();
+      else if (act === 'qp-copy') copyQuickPicks();
+      else if (act === 'qp-goto') switchTab('analysis');
+    });
+    $('#view-home').addEventListener('change', (e) => {
+      if (e.target.id !== 'homeStLeague') return;
+      state.homeStLeague = e.target.value;
+      paintHomeSt();
+    });
+    $('#view-home').addEventListener('keydown', (e) => {
+      if (e.target.id === 'fxScH' || e.target.id === 'fxScA') {
+        if (e.key === 'Enter') {
+          e.preventDefault();
+          const btn = $('.fx-sc-save');
+          if (btn) saveFixtureScore(btn.dataset.id);
+        } else if (e.key === 'Escape') {
+          e.preventDefault();
+          state.fxEdit = '';
+          paintHomeFx();
+        }
+        return;
+      }
+      if (e.target.id !== 'hhHome' && e.target.id !== 'hhAway') return;
+      if (e.key !== 'Enter') return;
+      e.preventDefault();
+      homeAnalyze();
+    });
+
+    // ---- 球员榜：联赛 / 榜单切换 / 立即更新 ----
+    $('#view-players').addEventListener('click', (e) => {
+      const btn = e.target.closest('[data-act]');
+      if (!btn) return;
+      const act = btn.dataset.act;
+      if (act === 'pl-league') { state.playersLeague = btn.dataset.lg; paintPlayers(); }
+      else if (act === 'pl-stat') { state.playersStat = btn.dataset.stat; paintPlayers(); }
+      else if (act === 'pl-refresh') refreshPlayers();
+    });
+
+    // ---- 联赛排名：切换联赛 / 刷新 ----
+    $('#view-standings').addEventListener('change', (e) => {
+      if (e.target.id !== 'stLeague') return;
+      state.standingsLeague = e.target.value;
+      renderStandingsView();
+    });
+    $('#view-standings').addEventListener('click', (e) => {
+      if (e.target.closest('[data-act="st-refresh"]')) { renderStandings(); return; }
+      const s = e.target.closest('[data-st-sort]');
+      if (s) {
+        state.stSort = s.dataset.stSort === 'ppg' ? 'ppg' : 'pts';
+        renderStandingsView();
+      }
+    });
+
+    // ---- 球队对比 ----
+    $('#view-compare').addEventListener('click', (e) => {
+      if (e.target.closest('#cmpRun')) { runCompare(); return; }
+      const act = e.target.closest('[data-act]');
+      if (act && act.dataset.act === 'cmp-analyze') cmpAnalyze();
+    });
+    $('#view-compare').addEventListener('keydown', (e) => {
+      if (e.target.id !== 'cmpA' && e.target.id !== 'cmpB') return;
+      if (e.key === 'Enter') { e.preventDefault(); runCompare(); }
+    });
+
+    // ---- 球队详情弹层 ----
+    $('#teamModalClose').addEventListener('click', closeTeam);
+    $('#teamModal').addEventListener('click', (e) => {
+      if (e.target.dataset && e.target.dataset.close === '1') closeTeam();
+    });
+    $('#teamModalBody').addEventListener('click', (e) => {
+      const rn = e.target.closest('.td-rename');
+      if (rn) { startTeamRename(); return; }
+      const rsave = e.target.closest('.td-rename-save');
+      if (rsave) { saveTeamRename(); return; }
+      const rcancel = e.target.closest('.td-rename-cancel');
+      if (rcancel) { cancelTeamRename(); return; }
+      const fix = e.target.closest('.td-fix-btn');
+      if (fix) { setFixtureTeam(teamDetail && teamDetail.team, fix.dataset.fix); return; }
+      const addBtn = e.target.closest('.td-fr-add');
+      if (addBtn) { startMatchAdd(); return; }
+      const addSave = e.target.closest('.td-fr.is-adding .td-me-save');
+      if (addSave) { saveMatchAdd(); return; }
+      const addCancel = e.target.closest('.td-fr.is-adding .td-me-cancel');
+      if (addCancel) { cancelMatchAdd(); return; }
+      const edit = e.target.closest('.td-fr-edit');
+      if (edit) { startMatchEdit(Number(edit.dataset.edit)); return; }
+      const save = e.target.closest('.td-me-save');
+      if (save) { saveMatchEdit(Number(save.dataset.i)); return; }
+      const cancel = e.target.closest('.td-me-cancel');
+      if (cancel) { cancelMatchEdit(Number(cancel.dataset.i)); return; }
+      const mg = e.target.closest('.td-merge');
+      if (mg) { mergeTeams(mg.dataset.keep, mg.dataset.drop); return; }
+      const ig = e.target.closest('.td-merge-ignore');
+      if (ig) {
+        ignoreHint(ig.dataset.a, ig.dataset.b);
+        const row = ig.closest('.td-sim');
+        if (row) row.remove();
+      }
+    });
+    $('#teamModalBody').addEventListener('change', (e) => {
+      const sel = e.target.closest('.td-league-sel');
+      if (sel) saveTeamLeague(sel.value);
+    });
+    $('#teamModalBody').addEventListener('keydown', (e) => {
+      const rbox = e.target.closest('.td-name.is-editing');
+      if (rbox) {
+        if (e.key === 'Enter') { e.preventDefault(); saveTeamRename(); }
+        else if (e.key === 'Escape') { e.stopPropagation(); cancelTeamRename(); }
+        return;
+      }
+      const abox = e.target.closest('.td-fr.is-adding');
+      if (abox) {
+        if (e.key === 'Enter') { e.preventDefault(); saveMatchAdd(); }
+        else if (e.key === 'Escape') { e.stopPropagation(); cancelMatchAdd(); }
+        return;
+      }
+      const box = e.target.closest('.td-fr.is-editing');
+      if (!box) return;
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        saveMatchEdit(Number(box.dataset.i));
+      } else if (e.key === 'Escape') {
+        e.stopPropagation();       // 只结束编辑，不关弹窗
+        cancelMatchEdit(Number(box.dataset.i));
+      }
+    });
+
+    // ---- 相似队名提醒 ----
+    $('#nameNotice').addEventListener('click', (e) => {
+      if (e.target.closest('[data-mn-all]')) {
+        ((state.result && state.result.meta && state.result.meta.nameHints) || [])
+          .forEach((h) => { state.hintHidden[hintKey(h.a, h.b)] = 1; });
+        renderNameNotice(state.result && state.result.meta);
+        return;
+      }
+      const skip = e.target.closest('.mn-skip');
+      if (skip) { ignoreHint(skip.dataset.a, skip.dataset.b); return; }
+      const mg = e.target.closest('.mn-merge');
+      if (mg) mergeTeams(mg.dataset.keep, mg.dataset.drop);
+    });
+    // ---- 任意球队名点开球队卡（hero / 历史交锋 / 球队卡内对手名）----
+    document.addEventListener('click', (e) => {
+      const link = e.target.closest('[data-open-team]');
+      if (link && link.dataset.openTeam) openTeam(link.dataset.openTeam);
+    });
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape' && $('#teamModal').classList.contains('show')) closeTeam();
+    });
+
+    $('#neutralChk').addEventListener('change', (e) => {
+      state.params.neutral = e.target.checked;
+      schedule(80);
+    });
+
+    const slider = (id, out, key, suffix, digits) => {
+      $(id).addEventListener('input', (e) => {
+        const v = parseFloat(e.target.value);
+        state.params[key] = v;
+        try { localStorage.setItem('footdad.' + key, String(v)); } catch (err) { /* 忽略 */ }
+        $(out).textContent = digits != null ? v.toFixed(digits) : v + suffix;
+        schedule();
+      });
+    };
+    slider('#halfLife', '#halfLifeOut', 'halfLife', ' 天');
+    slider('#ridge', '#ridgeOut', 'ridge', '', 2);
+    $('#tuneBtn').addEventListener('click', autoTune);
+
+    $('#runBtn').addEventListener('click', () => { state.pending = false; runAnalysis(); });
+
+    $('#view-analysis').addEventListener('input', (e) => {
+      const el = e.target;
+      if (!el.classList || !el.classList.contains('odds-input')) return;
+      state.odds[el.dataset.key] = el.value;
+      paintEv(el);
+      if (el.dataset.key.indexOf('1x2:') === 0) renderAdvice();
+    });
+
+    $('#view-analysis').addEventListener('click', (e) => {
+      const btn = e.target.closest('[data-act]');
+      if (!btn) return;
+      const act = btn.dataset.act;
+      if (act === 'log') openLogForm();
+      else if (act === 'log-save') saveLoggedResult();
+      else if (act === 'log-cancel') closeLogForm();
+      else if (act === 'form-adj') autoFormAdj(btn.dataset.side);
+      else if (act === 'intel-load') loadIntel(btn.dataset.force === '1');
+      else if (act === 'intel-adj') applyIntelAdj();
+      else if (act === 'intel-map-save') saveIntelMap(btn);
+      else if (act === 'exp-train') trainExperts();
+    });
+    $('#view-analysis').addEventListener('keydown', (e) => {
+      if (e.target.closest('.intel-map-row') && e.key === 'Enter') {
+        e.preventDefault();
+        const b = e.target.closest('.intel-map-row').querySelector('[data-act="intel-map-save"]');
+        if (b) saveIntelMap(b);
+        return;
+      }
+      if (!e.target.closest('.log-form')) return;
+      if (e.key === 'Enter') { e.preventDefault(); saveLoggedResult(); }
+      else if (e.key === 'Escape') { e.stopPropagation(); closeLogForm(); }
+    });
+
+    // ---- 联赛 tab：强度编辑 / 球队分配 ----
+    $('#view-leagues').addEventListener('click', (e) => {
+      if (e.target.closest('#lgAdd')) { addLeague(); return; }
+      if (e.target.closest('#lgGuess')) { autoAssignLeagues(); return; }
+      if (e.target.closest('#lgFit')) { fitLeagues(); return; }
+      if (e.target.closest('#lgSave')) { saveLeagues(); return; }
+      const del = e.target.closest('.lg-del[data-lgdel]');
+      if (del) removeLeague(del.dataset.lgdel);
+    });
+    $('#view-leagues').addEventListener('change', (e) => {
+      if (e.target.id === 'lgAuto') {
+        state.leagueAuto = !!e.target.checked;
+        try {
+          localStorage.setItem('footdad.leagueAuto', state.leagueAuto ? '1' : '0');
+        } catch (err) { /* 忽略 */ }
+        schedule(80);
+        return;
+      }
+      const sel = e.target.closest('.lg-team-sel');
+      if (sel) {
+        if (!state.leagues) return;
+        const team = sel.dataset.team;
+        if (sel.value) state.leagues.teams[team] = sel.value;
+        else delete state.leagues.teams[team];
+        renderLeagueTeams();
+        return;
+      }
+      const inp = e.target.closest('.lg-input');
+      if (inp) {
+        if (!state.leagues) return;
+        let v = parseFloat(inp.value);
+        if (!isFinite(v)) v = 0.8;
+        v = Math.min(2, Math.max(0.2, v));
+        inp.value = v.toFixed(2);
+        if (state.leagues.leagues[inp.dataset.lg] != null) {
+          state.leagues.leagues[inp.dataset.lg] = v;
+        }
+        return;
+      }
+      if (e.target.id === 'lgFilter') {
+        state.lgFilter = e.target.value;
+        renderLeagueTeams();
+      }
+    });
+    $('#view-leagues').addEventListener('input', (e) => {
+      if (e.target.id !== 'lgSearch') return;
+      state.lgQuery = e.target.value;
+      renderLeagueTeams();
+    });
+
+    // ---- 数据 tab：旧备份归档 ----
+    $('#view-data').addEventListener('click', (e) => {
+      if (e.target.closest('#bakClean')) archiveBackups();
+    });
+
+    $('#tabs').addEventListener('click', (e) => {
+      const btn = e.target.closest('.tab');
+      if (!btn) return;
+      switchTab(btn.dataset.tab);
+    });
+
+    $('#fileInput').addEventListener('change', (e) => {
+      const f = e.target.files && e.target.files[0];
+      if (f) uploadFile(f);
+      e.target.value = '';
+    });
+  }
+
+  // ---------------------------------------------------------------- 启动
+  bind();
+  boot();
+})();

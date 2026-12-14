@@ -1,0 +1,210 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>足球分析终端 · Dixon-Coles</title>
+<link rel="stylesheet" href="/style.css">
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>⚽</text></svg>">
+</head>
+<body>
+
+<div class="bg-glow" aria-hidden="true"></div>
+
+<header class="topbar">
+  <div class="brand">
+    <span class="brand-mark">FC</span>
+    <span class="brand-text">
+      <strong>FOOTBALL ANALYTICS</strong>
+      <small>Dixon-Coles 双泊松 · 赛前概率终端</small>
+    </span>
+  </div>
+  <div class="top-meta" id="topMeta"></div>
+</header>
+
+<main class="layout">
+
+  <!-- ========== 左侧控制台 ========== -->
+  <aside class="sidebar" id="sidebar">
+
+    <section class="block">
+      <div class="block-head">
+        <h2>数据库</h2>
+        <span class="hint" id="dataHint">读取中</span>
+      </div>
+      <select id="datasetSelect" class="select"></select>
+      <div class="dataset-meta" id="datasetMeta">—</div>
+      <div class="dataset-actions">
+        <label class="upload-btn" for="fileInput" title="解析后并入数据库，重复比赛自动跳过">
+          <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2">
+            <path d="M12 16V4m0 0L7 9m5-5 5 5M4 20h16"/>
+          </svg>
+          导入比分 CSV（并入数据库）
+          <input type="file" id="fileInput" accept=".csv,.json,.txt" hidden>
+        </label>
+      </div>
+    </section>
+
+    <section class="block">
+      <div class="block-head">
+        <h2>添加球队</h2>
+        <span class="hint" id="teamAddHint">写入数据库</span>
+      </div>
+      <input id="teamAddName" class="text-input" list="teamOptions" placeholder="球队名：新队或已有队"
+        maxlength="24" spellcheck="false" autocomplete="off">
+      <div class="ta-rows" id="teamAddRows"></div>
+      <div class="ta-actions">
+        <button class="btn ghost mini" id="teamAddRow" type="button" title="再加一场比赛">＋ 加一场</button>
+        <button class="btn ghost" id="teamAddSave" type="button" title="把球队和比赛存进数据库">存入数据库</button>
+      </div>
+      <p class="foot-note">本队固定，每行只填对手和比分 · 半场可选 · 重复场自动跳过</p>
+    </section>
+
+    <section class="block">
+      <div class="block-head"><h2>对阵</h2><span class="hint">输入即搜索球队</span></div>
+      <div class="fixture-pick">
+        <div class="pick-side">
+          <label>主队</label>
+          <div class="team-pick">
+            <input id="homeInput" class="text-input team-input" autocomplete="off" spellcheck="false"
+                   placeholder="搜索球队">
+            <button class="team-caret" id="homeCaret" type="button" tabindex="-1" title="展开全部">▾</button>
+            <div class="team-menu" id="homeMenu"></div>
+          </div>
+        </div>
+        <button class="swap-btn" id="swapBtn" title="交换主客">⇄</button>
+        <div class="pick-side">
+          <label>客队</label>
+          <div class="team-pick">
+            <input id="awayInput" class="text-input team-input" autocomplete="off" spellcheck="false"
+                   placeholder="搜索球队">
+            <button class="team-caret" id="awayCaret" type="button" tabindex="-1" title="展开全部">▾</button>
+            <div class="team-menu" id="awayMenu"></div>
+          </div>
+        </div>
+      </div>
+      <label class="switch-row">
+        <span>中立场（去掉主场优势）</span>
+        <input type="checkbox" id="neutralChk">
+        <i class="switch-ui"></i>
+      </label>
+    </section>
+
+    <section class="block">
+      <div class="block-head">
+        <h2>赛前修正</h2>
+        <span class="hint" id="adjHint">按缺阵情况折算 λ</span>
+      </div>
+      <div class="adj-team" id="adjHomeBox">
+        <div class="adj-head">
+          <span class="adj-name" id="adjHomeName">主队</span>
+          <button class="adj-reset" id="adjHomeReset" type="button">重置</button>
+        </div>
+        <div class="adj-presets" id="adjHomePresets"></div>
+        <div class="slider adj-slider">
+          <div class="slider-top"><span>进攻微调</span><output id="homeAttOut">×1.00</output></div>
+          <input type="range" id="homeAtt" min="0.6" max="1.2" step="0.01" value="1">
+        </div>
+        <div class="slider adj-slider">
+          <div class="slider-top"><span>防守微调（越大失球越多）</span><output id="homeDefOut">×1.00</output></div>
+          <input type="range" id="homeDef" min="0.8" max="1.4" step="0.01" value="1">
+        </div>
+        <div class="adj-final" id="adjHomeFinal">无修正</div>
+      </div>
+      <div class="adj-team" id="adjAwayBox">
+        <div class="adj-head">
+          <span class="adj-name" id="adjAwayName">客队</span>
+          <button class="adj-reset" id="adjAwayReset" type="button">重置</button>
+        </div>
+        <div class="adj-presets" id="adjAwayPresets"></div>
+        <div class="slider adj-slider">
+          <div class="slider-top"><span>进攻微调</span><output id="awayAttOut">×1.00</output></div>
+          <input type="range" id="awayAtt" min="0.6" max="1.2" step="0.01" value="1">
+        </div>
+        <div class="slider adj-slider">
+          <div class="slider-top"><span>防守微调（越大失球越多）</span><output id="awayDefOut">×1.00</output></div>
+          <input type="range" id="awayDef" min="0.8" max="1.4" step="0.01" value="1">
+        </div>
+        <div class="adj-final" id="adjAwayFinal">无修正</div>
+      </div>
+    </section>
+
+    <section class="block">
+      <div class="block-head">
+        <h2>模型参数</h2>
+        <span class="hint" id="modelHint"></span>
+      </div>
+      <div class="slider">
+        <div class="slider-top"><span>半衰期</span><output id="halfLifeOut">120 天</output></div>
+        <input type="range" id="halfLife" min="60" max="600" step="10" value="120">
+        <div class="slider-scale"><span>60 重近况</span><span>240</span><span>600 更稳</span></div>
+      </div>
+      <div class="slider">
+        <div class="slider-top"><span>岭正则</span><output id="ridgeOut">0.16</output></div>
+        <input type="range" id="ridge" min="0.02" max="0.50" step="0.01" value="0.16"
+          title="越大收缩越强：每队参数被拉向联赛平均。默认 0.16 约等于每队 4 场虚拟样本；数据很少或球队极多时调到 0.2~0.5，数据充足可降到 0.08">
+        <div class="slider-scale"><span>数据充足</span><span>0.16</span><span>0.50 极稀疏</span></div>
+      </div>
+      <button class="tune-btn" id="tuneBtn" type="button"
+        title="用当前数据做前向交叉验证，自动挑半衰期和岭正则（至少 60 场数据）">
+        <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2">
+          <path d="M4 20V10m6 10V4m6 16v-7m4 7H2"/>
+        </svg>
+        自动调参（按当前数据）
+      </button>
+    </section>
+
+    <button class="run-btn" id="runBtn">
+      <span class="run-dot"></span>
+      <span class="run-text">运行分析</span>
+    </button>
+    <p class="foot-note">纯本地计算 · 无第三方依赖 · 数据不会离开本机</p>
+  </aside>
+
+  <!-- ========== 右侧工作区 ========== -->
+  <section class="workspace">
+    <div class="name-notice" id="nameNotice" hidden></div>
+    <div class="workspace-head">
+      <nav class="tabs" id="tabs">
+        <button class="tab is-active" data-tab="home">首页</button>
+        <button class="tab" data-tab="analysis">比赛分析</button>
+        <button class="tab" data-tab="standings">联赛排名</button>
+        <button class="tab" data-tab="players">球员榜</button>
+        <button class="tab" data-tab="backtest">模型回测</button>
+        <button class="tab" data-tab="rank">实力榜</button>
+        <button class="tab" data-tab="compare">球队对比</button>
+        <button class="tab" data-tab="leagues">联赛</button>
+        <button class="tab" data-tab="data">数据</button>
+      </nav>
+      <div class="status" id="status"><i class="dot"></i><span>等待运行</span></div>
+    </div>
+
+    <div class="views">
+      <div class="view is-active" id="view-home"></div>
+      <div class="view" id="view-analysis"></div>
+      <div class="view" id="view-standings"></div>
+      <div class="view" id="view-players"></div>
+      <div class="view" id="view-backtest"></div>
+      <div class="view" id="view-rank"></div>
+      <div class="view" id="view-compare"></div>
+      <div class="view" id="view-leagues"></div>
+      <div class="view" id="view-data"></div>
+    </div>
+  </section>
+
+</main>
+
+<div class="modal" id="teamModal" aria-hidden="true">
+  <div class="modal-backdrop" data-close="1"></div>
+  <div class="modal-card" role="dialog" aria-modal="true" aria-label="球队详情">
+    <button class="modal-close" id="teamModalClose" type="button" title="关闭">×</button>
+    <div class="modal-body" id="teamModalBody"></div>
+  </div>
+</div>
+
+<div class="toast" id="toast"></div>
+<datalist id="teamOptions"></datalist>
+
+<script src="/app.js"></script>
+</body>
+</html>
