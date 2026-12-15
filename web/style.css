@@ -1313,6 +1313,7 @@ input[type="range"]::-moz-range-thumb {
 .rf-chip.W { background: rgba(46, 230, 107, .16); color: var(--green); }
 .rf-chip.D { background: rgba(255, 255, 255, .08); color: var(--text-2); }
 .rf-chip.L { background: rgba(255, 95, 112, .16); color: var(--red-2); }
+.rf-shift { font-size: 11px; line-height: 1.7; color: var(--gold); }
 .rf-act { margin-top: auto; }
 .rf-btn {
   padding: 5px 12px;
@@ -1439,6 +1440,35 @@ input[type="range"]::-moz-range-thumb {
 .intel-adj-kv b { font-family: var(--mono); font-weight: 600; color: var(--text-2); }
 .intel-adj-edge { margin-left: auto; font-family: var(--mono); font-size: 11px; color: var(--text-2); }
 .intel-adj-act { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin-top: 9px; }
+.intel-venue { display: flex; align-items: baseline; gap: 14px; flex-wrap: wrap; margin: 2px 0 8px; font-size: 11px; color: var(--text-3); }
+.intel-change {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin: 8px 0 10px;
+  padding: 10px 13px;
+  border-radius: 12px;
+  border: 1px solid rgba(245, 181, 61, .38);
+  background: rgba(245, 181, 61, .07);
+}
+.intel-change-body { font-size: 12px; line-height: 1.7; color: var(--text-2); }
+.intel-change-body b { color: var(--gold); }
+.intel-change-detail { font-size: 11px; color: var(--text-3); }
+.intel-events {
+  margin: 8px 0 10px;
+  padding: 10px 13px;
+  border-radius: 12px;
+  border: 1px solid rgba(245, 181, 61, .32);
+  background: rgba(245, 181, 61, .05);
+}
+.intel-events.has-red { border-color: rgba(255, 95, 112, .4); background: rgba(255, 95, 112, .06); }
+.intel-events-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.intel-events-head b { font-size: 12px; color: var(--text); }
+.intel-events-list { margin: 7px 0 0; padding-left: 18px; font-size: 11.5px; line-height: 1.85; color: var(--text-2); }
+.intel-events-list b { font-family: var(--mono); font-weight: 600; color: var(--text); }
+.intel-events-note { margin-top: 6px; font-size: 11px; line-height: 1.75; color: var(--text-3); }
 @media (max-width: 900px) {
   .intel-absent { grid-template-columns: 1fr; }
   .intel-adj-edge { margin-left: 0; }
@@ -1726,6 +1756,72 @@ input.odds-input:focus {
   border-color: rgba(46, 230, 107, .5);
   box-shadow: 0 0 0 2px rgba(46, 230, 107, .09);
 }
+
+/* 市场抽水 / 返还率折算 */
+.odds-meta {
+  margin-top: 10px;
+  font-size: 11px;
+  line-height: 1.75;
+  color: var(--text-2);
+}
+.odds-meta .rate-pill { display: inline-block; margin-right: 9px; white-space: nowrap; }
+.odds-meta .rate-pill b { color: var(--gold); font-family: var(--mono); font-weight: 600; }
+.odds-meta-note { margin-top: 3px; font-size: 10.5px; line-height: 1.7; color: var(--text-3); }
+.odds-rate {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 10px;
+  padding: 7px 10px;
+  border: 1px solid var(--line-soft);
+  border-radius: 9px;
+  background: rgba(255, 255, 255, .02);
+  font-size: 11.5px;
+  color: var(--text-2);
+}
+.odds-rate label { color: var(--text-2); font-weight: 600; }
+.rate-field {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  color: var(--text-3);
+  font-family: var(--mono);
+}
+.rate-field input {
+  width: 52px;
+  padding: 3px 6px;
+  border-radius: 6px;
+  border: 1px solid #223040;
+  background: #080d12;
+  color: var(--text);
+  font-family: var(--mono);
+  font-size: 11.5px;
+  text-align: right;
+}
+.rate-field input:focus {
+  outline: none;
+  border-color: rgba(46, 230, 107, .5);
+  box-shadow: 0 0 0 2px rgba(46, 230, 107, .09);
+}
+.mv-cell {
+  margin-top: 2px;
+  font-size: 10px;
+  font-weight: 500;
+  line-height: 1.55;
+  color: var(--text-3);
+}
+.mv-cell.dim { color: var(--text-3); }
+.mv-cell.pos { color: var(--green-2); }
+.fair-ref {
+  display: block;
+  margin-top: 1px;
+  font-size: 10px;
+  line-height: 1.5;
+  color: var(--text-3);
+}
+.half-fair .fair-ref { display: inline; font-size: 10px; }
+.hf-cell .fair-ref { margin-top: 0; font-size: 9px; }
 
 /* ============================ 堆叠条 ============================ */
 .stack {
@@ -2945,6 +3041,7 @@ body.modal-open { overflow: hidden; }
 .sum-p { margin: 0 0 9px; }
 .sum-p:last-child { margin-bottom: 0; }
 .sum-p b { color: var(--text); font-weight: 600; }
+.sum-act { padding: 2px 8px; font-size: 11px; margin-left: 4px; vertical-align: baseline; }
 
 /* ---------- 推理因素拆解 ---------- */
 .fx-wrap {
@@ -3006,7 +3103,20 @@ body.modal-open { overflow: hidden; }
 .adv-row + .adv-row { border-top: 1px solid var(--line-soft); }
 .adv-row.is-value { background: rgba(46, 230, 107, .06); }
 .adv-k { color: var(--text); font-weight: 600; }
-.adv-p { color: var(--text-2); font-family: var(--mono); }
+.adv-p { color: var(--text-2); font-family: var(--mono); display: flex; flex-direction: column; line-height: 1.35; }
+.adv-mp { font-style: normal; font-size: 10px; color: var(--text-3); }
+.adv-rate {
+  margin-top: 10px;
+  padding: 8px 11px;
+  border-radius: 9px;
+  border: 1px solid var(--line-soft);
+  background: rgba(255, 255, 255, .02);
+  font-size: 11.5px;
+  line-height: 1.8;
+  color: var(--text-2);
+}
+.adv-rate b { color: var(--gold); font-family: var(--mono); font-weight: 600; }
+.adv-rate.dim { color: var(--text-3); }
 .adv-fair, .adv-mkt { color: var(--text-3); font-family: var(--mono); font-size: 11.5px; }
 .adv-ev { font-family: var(--mono); text-align: right; color: var(--text-2); }
 .adv-ev.pos { color: var(--green-2); }

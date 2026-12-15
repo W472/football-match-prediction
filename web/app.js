@@ -25,6 +25,11 @@
   const LS_MATCHES_BAK = 'football.manualMatches.bak';   // 清空前留的底，误清可恢复
 
   // 赛前修正预设：勾选后乘到对应系数上（缺阵越多折扣越大）
+  // 动机类预设（保级生死战 / 杯赛两回合）按实证方向给温和幅度：双回合首回合均进球
+  // 低于预期、次回合高于预期（1 球分差时落后方场均 1.7 球），保级队主场略好于模型预期；
+  // 样本不足百场、不显著，所以不进模型，由人工判断后勾选折算
+  // 红牌预设（少打一人）取自 2026-27 五联赛红牌场次边际效应：被罚下一方场均进球
+  // ×0.67、失球 ×1.40（整场平均口径）；比赛内事件无法赛前预测，只供出现红牌后粗估
   const ADJ_PRESETS = [
     { id: 'fw', label: '核心前锋缺阵', att: 0.86, def: 1.00 },
     { id: 'mf', label: '主力中场缺阵', att: 0.93, def: 1.03 },
@@ -34,7 +39,12 @@
     { id: 'bad', label: '近期状态差', att: 0.93, def: 1.06 },
     { id: 'hot', label: '状态火热', att: 1.06, def: 0.97 },
     { id: 'must', label: '关键战动力足', att: 1.04, def: 0.99 },
+    { id: 'releg', label: '保级生死战', att: 1.05, def: 0.98 },
+    { id: 'cup1', label: '杯赛首回合', att: 0.93, def: 0.95 },
+    { id: 'cupchase', label: '次回合落后搏命', att: 1.09, def: 1.04 },
+    { id: 'cuphold', label: '次回合领先守成', att: 0.94, def: 0.96 },
     { id: 'travel', label: '长途奔波', att: 0.97, def: 1.03 },
+    { id: 'red', label: '少打一人（红牌）', att: 0.67, def: 1.40 },
   ];
 
   // ---------------------------------------------------------------- 状态
@@ -45,6 +55,7 @@
     teams: [],
     prob: Object.create(null),
     odds: Object.create(null),
+    payoutRate: 70,         // 竞彩返还率 %：折算其它玩法表的“竞彩参考赔率”（默认七成，可在胜平负卡片里改）
     adj: {
       home: { picks: {}, att: 1, def: 1 },
       away: { picks: {}, att: 1, def: 1 },
@@ -76,6 +87,8 @@
     dataHtml: null,
     dataKey: null,
     intel: null,            // 赛前情报：{key, phase: 'loading'|'done'|'error', data, error}
+    intelApplied: null,     // 已应用的情报快照：{key, lineupType, home, away, suggest}（检测临场变化）
+    intelAutoKey: '',       // 已自动预取过的对阵 key（避免反复自动请求）
     experts: null,          // 市场专家明细：/api/experts 的状态（LogLoss / 启用桶数）
     homeFx: null,           // 未来两日对阵：/api/fixtures 的结果
     homeFxPhase: '',        // '' | 'loading' | 'error'
@@ -534,6 +547,7 @@
         neutral: !!d.neutral,
         halfLife: d.halfLife != null ? d.halfLife : 120,
         ridge: d.ridge != null ? d.ridge : 0.16,
+        matchLeague: '',
       };
       // 滑块偏好的本地保存：刷新后沿用上次手动设置（自动调参也会写入）
       try {
@@ -541,6 +555,8 @@
         if (hl >= 30 && hl <= 3000) state.params.halfLife = hl;
         const rg = parseFloat(localStorage.getItem('footdad.ridge'));
         if (rg >= 0 && rg <= 1) state.params.ridge = rg;
+        const pr = parseFloat(localStorage.getItem('footdad.payoutRate'));
+        if (pr >= 10 && pr <= 100) state.payoutRate = pr;
       } catch (err) { /* 忽略 */ }
       fillDatasetSelect();
       paintDatasetMeta(state.params.dataFile);
@@ -675,6 +691,21 @@
     renderAdj();
   }
 
+  // 数据总结里的一键预设（如「保级生死战」）：勾选对应侧预设（已勾则取消）并重算
+  function quickAdjPreset(btn) {
+    const side = btn.dataset.side === 'away' ? 'away' : 'home';
+    const id = btn.dataset.id || '';
+    const preset = ADJ_PRESETS.find((p) => p.id === id);
+    if (!preset) return;
+    const a = adjSide(side);
+    if (a.picks[id]) delete a.picks[id];
+    else a.picks[id] = 1;
+    renderAdj();
+    schedule(120);
+    toast((a.picks[id] ? '已勾选' : '已取消') + '「' + preset.label + '」（' +
+      (side === 'home' ? '主队' : '客队') + '）');
+  }
+
   // ---------------------------------------------------------------- 球队搜索
   // 精确 100 > 开头 80 > 包含 60 > 子序列 40 > 不匹配 -1
   function matchScore(name, q) {
@@ -743,6 +774,7 @@
 
   function chooseTeam(side, team) {
     state.params[side] = team;
+    state.params.matchLeague = '';        // 手动换队后不再对应对阵表那场赛事
     const input = $('#' + side + 'Input');
     if (input) input.value = team;
     // 两队撞车：把另一侧换成候选里的第一支不同球队
@@ -835,6 +867,7 @@
       ridge: p.ridge,
       maxGoals: 10,
       leagueAuto: state.leagueAuto,
+      matchLeague: p.matchLeague || '',
     };
     if (p.dataFile === MANUAL_KEY) body.matches = state.matches;
     return body;
@@ -866,6 +899,12 @@
       renderRank(d.rank, d.meta);
       $('#modelHint').textContent = 'ρ ' + num(d.meta.rho, 3);
       setStatus('已更新 · ' + d.meta.elapsedMs + ' ms' + (d.meta.cached ? ' · 缓存' : ' · 重新拟合'), 'ok');
+      // 赛前情报自动预取：每个对阵只自动触发一次，后台进行不阻塞主分析
+      // （失败时卡片里照常给出原因与重试，不影响分析结果）
+      if (state.params.home && state.params.away && state.intelAutoKey !== intelKey()) {
+        state.intelAutoKey = intelKey();
+        loadIntel();
+      }
     } catch (e) {
       const shortManual = state.params.dataFile === MANUAL_KEY && state.matches.length < 10;
       setStatus(shortManual ? '等数据' : '计算失败', shortManual ? 'busy' : 'err');
@@ -1037,7 +1076,7 @@
     }
   }
 
-  // 联赛 pill：同联赛「X 联赛内部」；跨联赛显示强度修正倍数
+  // 联赛 pill：同联赛「X 联赛内部」；跨联赛（含未分配虚拟强度）显示强度修正倍数
   function leaguePill(f) {
     const hl = f.homeLeague, al = f.awayLeague;
     if (hl && al && hl === al) {
@@ -1048,8 +1087,25 @@
       const tip = f.leagueDynamic
         ? '跨联赛对阵：强度已按 ' + (f.leagueGames || 0) + ' 场跨联赛比赛动态校准，λ 按强度比修正（主队视角）'
         : '跨联赛对阵：当前使用配置中的固定强度，λ 按强度比修正（主队视角）';
-      return '<span class="pill gold" title="' + tip + '">' +
+      return '<span class="pill gold" title="' + esc(tip) + '">' +
         esc(hl) + ' vs ' + esc(al) + ' · 强度修正 ×' + num(f.leagueRatio) + '</span>';
+    }
+    if (f.unknownSide) {
+      const sideTxt = f.unknownSide === 'home' ? '主队' : '客队';
+      const us = Number(f.unknownStrength);
+      const tip = '跨联赛对阵：' + sideTxt + '未分配联赛，按虚拟强度 ' +
+        (isFinite(us) ? num(us, 2) : '0.65') + ' 计' +
+        (f.leagueDynamic
+          ? '（已按 ' + (f.leagueGames || 0) + ' 场跨联赛比赛动态校准）'
+          : '') +
+        '，λ 按强度比修正（主队视角）；可在「联赛」页给球队分配联赛';
+      return '<span class="pill gold" title="' + esc(tip) + '">' +
+        esc(hl || '未分配') + ' vs ' + esc(al || '未分配') +
+        ' · 强度修正 ×' + num(f.leagueRatio) + '</span>';
+    }
+    if (!hl && !al) {
+      return '<span class="pill" title="两队都未分配联赛，按同一虚拟强度计，强度自动抵消；可在「联赛」页给球队分配联赛">' +
+        '两队均未分配联赛</span>';
     }
     if (hl) return '<span class="pill" title="主队所属联赛">' + esc(hl) + '</span>';
     if (al) return '<span class="pill" title="客队所属联赛">' + esc(al) + '</span>';
@@ -1279,6 +1335,12 @@
             ' · <span class="rf-tone ' + tone + '">' + toneTxt + '</span></span>' +
         '</div>' +
         '<div class="rf-games">' + chips + '</div>' +
+        ((d.formShift && d.formShift[key] && d.formShift[key].sig)
+          ? '<div class="rf-shift">较此前 ' + d.formShift[key].prevN + ' 场变化明显：场均进 ' +
+            num(d.formShift[key].prevGf) + '→' + num(d.formShift[key].recentGf) +
+            '、失 ' + num(d.formShift[key].prevGa) + '→' + num(d.formShift[key].recentGa) +
+            '（换血信号，见数据总结）</div>'
+          : '') +
         '<div class="rf-act">' +
           '<button class="rf-btn" type="button" data-act="form-adj" data-side="' + key + '">按状态自动修正</button>' +
         '</div>' +
@@ -1287,7 +1349,9 @@
     return '<div class="rf-wrap">' + side('home', d.fixture.home) + side('away', d.fixture.away) + '</div>' +
       '<p class="fx-note">模型靠 120 天时间衰减吸收状态信息（1324 场样本外评估显示再加显式状态项没有增益），' +
       '所以状态不自动进模型。想手动折算：点「按状态自动修正」，近 5 场积分率 ≥65% 记「状态火热」、' +
-      '≤30% 记「近期状态差」，写入赛前修正后立即重算，可随时取消。</p>';
+      '≤30% 记「近期状态差」，写入赛前修正后立即重算，可随时取消。若近 5 场与本队此前战绩相比攻防突变' +
+      '（z≥2 且差 ≥0.5 球），会标出「换血信号」，可在「数据总结」里一键把半衰期调到 60 天，' +
+      '让近期比赛主导参数（全局设置，可用左侧滑块随时调回）。</p>';
   }
 
   function autoFormAdj(side) {
@@ -1313,6 +1377,19 @@
     schedule(120);
   }
 
+  // 换血信号的一键操作：把半衰期调到 60 天，让近期比赛主导参数（全局设置，滑块可调回）
+  function shortenHalfLife() {
+    const cur = Number(state.params.halfLife) || 120;
+    if (cur <= 60) { toast('当前半衰期已是 ' + cur + ' 天，近期权重已经较高'); return; }
+    state.params.halfLife = 60;
+    try { localStorage.setItem('footdad.halfLife', '60'); } catch (err) { /* 忽略 */ }
+    const inp = $('#halfLife'), out = $('#halfLifeOut');
+    if (inp) inp.value = 60;
+    if (out) out.textContent = '60 天';
+    schedule(120);
+    toast('半衰期已从 ' + cur + ' 天调到 60 天，更看重近期数据；用完可在左侧滑块调回');
+  }
+
   // ---------------------------------------------------------------- 赛前情报
   // 从 FotMob 抓预计首发与伤停（后端 intel.py），折算成赛前修正建议。
   // 显式动作触发：点按钮才发请求（首次可能 10~60 秒），不影响主分析速度。
@@ -1326,12 +1403,72 @@
     squad: '常规首发 · 估算',
   };
 
+  // 伤停类型中文化（FotMob unavailability.type 原值 → 中文）
+  const INTEL_ABSENT_TYPE = {
+    injury: '伤病', suspension: '停赛', doubtful: '存疑', illness: '生病',
+    knock: '轻伤', fatigue: '疲劳', international: '国家队',
+    'international duty': '国家队征召', loan: '租借', other: '其他',
+  };
+  function intelAbsentType(t) {
+    const k = String(t || '').trim().toLowerCase();
+    return INTEL_ABSENT_TYPE[k] || t || '';
+  }
+
+  // 两队当前首发名单（用于对比「应用修正之后」阵容是否临场变化）
+  function intelStarters(x) {
+    const names = (p) => ((p && p.starters) || []).map((s) => s.name).filter(Boolean);
+    return { home: names(x.home), away: names(x.away) };
+  }
+
+  // 已应用修正后临场阵容又变了：官方首发公布 / 名单换人 / 建议系数变化 → 提醒重新确认
+  function intelChangeHtml(x, hn, an) {
+    const ap = state.intelApplied;
+    if (!ap || ap.key !== intelKey()) return '';
+    const m = x.match || {};
+    const s = x.suggest || {};
+    const curType = m.lineupType || '';
+    const names = intelStarters(x);
+    const swap = (oldNames, newNames) => {
+      const oldSet = new Set(oldNames || []);
+      const newSet = new Set(newNames || []);
+      return {
+        out: (oldNames || []).filter((n) => !newSet.has(n)),
+        in: (newNames || []).filter((n) => !oldSet.has(n)),
+      };
+    };
+    const swaps = [[hn, swap(ap.home, names.home)], [an, swap(ap.away, names.away)]]
+      .filter((pair) => pair[1].out.length || pair[1].in.length);
+    const official = ap.lineupType !== curType && curType === 'standard';
+    const coefChanged = ['homeAttAdj', 'homeDefAdj', 'awayAttAdj', 'awayDefAdj']
+      .some((k) => Math.abs((Number(ap.suggest && ap.suggest[k]) || 1) - (Number(s[k]) || 1)) > 1e-9);
+    if (!official && !swaps.length && !coefChanged) return '';
+    const lines = [];
+    if (official) {
+      lines.push('官方首发已公布（原修正基于' + (INTEL_TYPE[ap.lineupType] || '旧版阵容') + '）');
+    }
+    swaps.forEach((pair) => {
+      const label = pair[0];
+      const d = pair[1];
+      const bits = [];
+      if (d.in.length) bits.push('换上 ' + d.in.slice(0, 3).join('、') + (d.in.length > 3 ? ' 等 ' + d.in.length + ' 人' : ''));
+      if (d.out.length) bits.push('换下 ' + d.out.slice(0, 3).join('、') + (d.out.length > 3 ? ' 等 ' + d.out.length + ' 人' : ''));
+      lines.push(label + '：' + bits.join('，'));
+    });
+    if (coefChanged && !official && !swaps.length) lines.push('最新情报的建议系数已变化');
+    if (coefChanged && (official || swaps.length)) lines.push('建议系数已按新阵容重算');
+    return '<div class="intel-change">' +
+      '<div class="intel-change-body"><b>临场阵容有变</b>：已应用的修正基于旧情报' +
+        '<div class="intel-change-detail">' + lines.map(esc).join('<br>') + '</div></div>' +
+      '<button class="rf-btn" data-act="intel-adj" type="button">按最新情报更新修正</button>' +
+    '</div>';
+  }
+
   function intelBlock() {
     const it = state.intel;
     const fresh = it && it.key === intelKey();
     if (!state.params.home || !state.params.away || !fresh) {
       return '<div class="intel-empty">' +
-        '<div class="intel-intro">从 FotMob 抓取两队的预计首发与伤停名单，按「锋线 / 中场 / 防线 / 门将」' +
+        '<div class="intel-intro">分析完成后会自动从 FotMob 抓取两队的预计首发与伤停名单，按「锋线 / 中场 / 防线 / 门将」' +
         '评分算出对位差，再折算成赛前修正系数。抓取失败不影响主分析。</div>' +
         '<div class="intel-act">' +
           '<button class="rf-btn" data-act="intel-load" type="button">获取赛前情报</button>' +
@@ -1360,6 +1497,37 @@
     return intelResult(it.data);
   }
 
+  // 比赛内事件（红牌 / 点球）：赛前模型不包含；FotMob 抓到比赛状态与事件时只展示提示
+  function intelEventsHtml(ev, hn, an) {
+    if (!ev || (!ev.started && !(ev.events || []).length)) return '';
+    const list = ev.events || [];
+    const c = ev.counts || {};
+    const redN = (c.redHome || 0) + (c.redAway || 0);
+    const penN = (c.penHome || 0) + (c.penAway || 0);
+    const missN = (c.penMissHome || 0) + (c.penMissAway || 0);
+    const sideName = (s) => (s === 'home' ? hn : s === 'away' ? an : '中立');
+    const items = list.map((e) =>
+      '<li><b>' + (e.time != null ? e.time + "'" : '—') + '</b> ' + esc(e.label) +
+      (e.player ? ' · ' + esc(e.player) : '') +
+      (e.side ? '（' + esc(sideName(e.side)) + '）' : '') + '</li>').join('');
+    const stateTxt = ev.finished ? '比赛已结束' : (ev.live ? '比赛进行中' : '比赛已开赛');
+    const warn = ev.finished
+      ? '赛前模型不包含红牌、点球等比赛内事件，本页赛前概率只是开赛前的判断，复盘时请结合上述事件看。'
+      : '赛前模型不包含红牌、点球等比赛内事件，比赛进行中不要直接套用本页概率；出现红牌后可在左侧给被罚下一方勾「少打一人（红牌）」粗估（整场平均口径）。';
+    return '<div class="intel-events' + (redN ? ' has-red' : '') + '">' +
+      '<div class="intel-events-head">' +
+        '<span class="pill ' + (redN ? 'red' : 'gold') + '">' + stateTxt + '</span>' +
+        '<b>比赛内事件</b>' +
+        (redN ? '<span class="pill red">红牌 ' + redN + ' 张</span>' : '') +
+        (penN ? '<span class="pill gold">点球 ' + penN + ' 次</span>' : '') +
+        (missN ? '<span class="pill gold">点球未进 ' + missN + ' 次</span>' : '') +
+        (!list.length ? '<span class="card-note">FotMob 暂未记录红牌或点球</span>' : '') +
+      '</div>' +
+      (items ? '<ul class="intel-events-list">' + items + '</ul>' : '') +
+      '<div class="intel-events-note">' + warn + '</div>' +
+    '</div>';
+  }
+
   function intelResult(x) {
     const m = x.match || {};
     const hp = x.home || {}, ap = x.away || {};
@@ -1380,11 +1548,26 @@
       (dateTxt ? '<span class="pill">' + esc(dateTxt) + ' UTC</span>' : '') +
       (mode ? '<span class="pill ' + (m.lineupType === 'squad' ? 'gold' : 'green') + '">' + esc(mode) + '</span>' : '') +
       (gotTxt && !cache.stale ? '<span class="pill">获取于 ' + esc(gotTxt) + '</span>' : '') +
-      (cache.stale ? '' : '<button class="intel-refetch" data-act="intel-load" data-force="1" type="button">重新获取</button>') +
+      (cache.stale ? '' : '<button class="intel-refetch" data-act="intel-load" data-force="1" type="button" ' +
+        'title="强制重抓比赛页最新阵容（官方首发公布后用这里更新）">重新获取</button>') +
       (m.lineupType === 'squad'
         ? '<span class="card-note">本场预计首发尚未发布（一般赛前 1~2 天更新），以下为两队当前常规首发与伤停画像</span>'
         : '') +
     '</div>';
+    const v = x.venue || {};
+    const venueBits = [];
+    if (v.stadium) {
+      const extra = [];
+      if (v.capacity) extra.push(v.capacity + ' 座');
+      if (v.surface) extra.push(v.surface === 'grass' ? '草皮' : esc(v.surface));
+      venueBits.push('<span>球场 ' + esc(v.stadium) + (v.city ? ' · ' + esc(v.city) : '') +
+        (extra.length ? '（' + extra.join(' · ') + '）' : '') + '</span>');
+    }
+    if (v.referee) venueBits.push('<span>裁判 ' + esc(v.referee) + '</span>');
+    const venueLine = venueBits.length
+      ? '<div class="intel-venue">' + venueBits.join('') + '</div>' : '';
+    const changeLine = intelChangeHtml(x, hn, an);
+    const eventsLine = intelEventsHtml(x.events, hn, an);
 
     const gcell = (p, k) => (p.groups && p.groups[k] != null ? num(p.groups[k], 2) : '—');
     const star = (v) => (v == null ? '' : '<span class="intel-star">' + num(v, 2) + '</span>');
@@ -1413,7 +1596,7 @@
         '<div class="intel-abs' + (a.key ? ' key' : '') + '">' +
           '<span class="intel-abs-name">' + esc(a.name) + '</span>' +
           (a.rating != null ? '<span class="intel-abs-score">' + num(a.rating, 2) + '</span>' : '') +
-          '<span class="intel-abs-note">' + esc([a.type, a.return].filter(Boolean).join(' · ')) + '</span>' +
+          '<span class="intel-abs-note">' + esc([intelAbsentType(a.type), a.return].filter(Boolean).join(' · ')) + '</span>' +
         '</div>').join('');
       return '<div class="intel-side"><div class="intel-side-head">' + esc(name) + '</div>' + rows + '</div>';
     };
@@ -1436,7 +1619,7 @@
 
     const basisNote = (hp.basis === 'value' || ap.basis === 'value')
       ? '<p class="fx-note">部分球员没有赛季评分，已用身价折算估算分（幅度已打折）。</p>' : '';
-    return staleBar + head + table +
+    return staleBar + head + venueLine + eventsLine + changeLine + table +
       '<div class="intel-absent">' + absent(hp, hn) + absent(ap, an) + '</div>' +
       adjLine + basisNote;
   }
@@ -1446,7 +1629,8 @@
     const key = intelKey();
     if (!force && it && it.phase === 'loading' && it.key === key) return;
     if (!state.params.home || !state.params.away) return;
-    state.intel = { key: key, phase: 'loading' };
+    const req = { key: key, phase: 'loading' };
+    state.intel = req;
     if (state.result) renderAnalysis(state.result);
     // 加载计时：只更新小节点文字，不重绘整页
     const t0 = Date.now();
@@ -1463,8 +1647,10 @@
       const q = '/api/intel?home=' + encodeURIComponent(state.params.home) +
         '&away=' + encodeURIComponent(state.params.away) + (force ? '&refresh=1' : '');
       const d = await api(q);
+      if (state.intel !== req) { clearInterval(timer); return; }   // 已换对阵，丢弃旧响应
       state.intel = { key: key, phase: 'done', data: d };
     } catch (e) {
+      if (state.intel !== req) { clearInterval(timer); return; }
       state.intel = { key: key, phase: 'error', error: e.message };
     }
     clearInterval(timer);
@@ -1481,6 +1667,17 @@
       a.att = Number(s[side + 'AttAdj']) || 1;
       a.def = Number(s[side + 'DefAdj']) || 1;
     });
+    // 记下应用时的阵容与系数：之后官方首发公布 / 名单变化时据此提醒重新确认
+    const st = intelStarters(it.data);
+    state.intelApplied = {
+      key: it.key,
+      lineupType: (it.data.match && it.data.match.lineupType) || '',
+      home: st.home, away: st.away,
+      suggest: {
+        homeAttAdj: s.homeAttAdj, homeDefAdj: s.homeDefAdj,
+        awayAttAdj: s.awayAttAdj, awayDefAdj: s.awayDefAdj,
+      },
+    };
     renderAdj();
     schedule(120);
     toast('已应用赛前情报修正：' + state.params.home + ' 进球 ×' + num(s.homeAttAdj, 2) +
@@ -1524,17 +1721,28 @@
     const row = (key, label, x) =>
       '<tr data-outcome="' + key + '">' +
         '<td class="strong">' + label + '</td>' +
-        '<td class="mono strong">' + pct(x.p) + '</td>' +
+        '<td class="mono strong">' + pct(x.p) +
+          '<div class="mv-cell dim">去水 —</div></td>' +
         '<td class="mono">' + odd(x.fair) + '</td>' +
         '<td><input class="odds-input" data-key="1x2:' + key + '" placeholder="—" inputmode="decimal"></td>' +
         '<td class="ev-cell dim">—</td>' +
         '<td class="kelly-cell dim">—</td>' +
       '</tr>';
     return '<div class="table-wrap"><table class="data">' +
-      '<thead><tr><th>结果</th><th>概率</th><th>公平</th><th>市场赔率</th><th>期望</th><th>凯利</th></tr></thead>' +
+      '<thead><tr><th>结果</th><th>概率 / 市场去水</th><th>公平</th><th>市场赔率</th><th>期望</th><th>凯利</th></tr></thead>' +
       '<tbody>' + row('home', '主胜', o.home) + row('draw', '平局', o.draw) + row('away', '客胜', o.away) +
       '</tbody></table></div>' +
-      '<p class="card-note" style="margin:12px 0 0">期望为正说明市场赔率高于模型概率隐含的价值；' +
+      '<div class="odds-meta" id="oddsMeta"></div>' +
+      '<div class="odds-rate">' +
+        '<label for="payoutRate">竞彩返还率</label>' +
+        '<span class="rate-field"><input id="payoutRate" type="number" min="10" max="100" step="0.5" value="' +
+          esc(String(state.payoutRate)) + '" inputmode="decimal"><span>%</span></span>' +
+        '<span class="dim">（折算用，对应抽水 <b id="payoutVigOut">' + pct(1 - payoutFrac()) + '</b>）</span>' +
+        '<button class="rf-btn sum-act" type="button" data-act="rate-sync" id="rateSync" hidden>套用反推值</button>' +
+      '</div>' +
+      '<p class="card-note" style="margin:8px 0 0">公平 = 1 ÷ 模型概率（无抽水理论值）。' +
+      '「竞彩返还率」用于其它玩法表：竞彩参考赔率 = 公平赔率 × 返还率；' +
+      '填齐三项官方赔率后自动反推实际返还率与去水概率（不同玩法可分别改这个比例）。' +
       '凯利建议取 1/4 注。</p>';
   }
 
@@ -1583,14 +1791,18 @@
         '<td class="mono ' + (h.pWin === best ? 'pos' : '') + '">' + pct(h.pWin) + '</td>' +
         '<td class="mono ' + (h.pDraw === best ? 'pos' : '') + '">' + pct(h.pDraw) + '</td>' +
         '<td class="mono ' + (h.pLose === best ? 'pos' : '') + '">' + pct(h.pLose) + '</td>' +
-        '<td class="mono dim">' + odd(h.fairWin) + ' / ' + odd(h.fairDraw) + ' / ' + odd(h.fairLose) + '</td>' +
+        '<td class="mono dim">' + odd(h.fairWin) + ' / ' + odd(h.fairDraw) + ' / ' + odd(h.fairLose) +
+          '<div class="fair-ref" data-fair="' + fairAttr([h.fairWin, h.fairDraw, h.fairLose]) + '">' +
+          esc(refText([h.fairWin, h.fairDraw, h.fairLose])) + '</div></td>' +
       '</tr>';
     }).join('');
     return '<div class="table-wrap"><table class="data">' +
-      '<thead><tr><th>让球</th><th>让胜</th><th>让平</th><th>让负</th><th>公平赔率</th></tr></thead>' +
+      '<thead><tr><th>让球</th><th>让胜</th><th>让平</th><th>让负</th><th>公平 / 竞彩参考</th></tr></thead>' +
       '<tbody>' + rows + '</tbody></table></div>' +
       '<p class="card-note" style="margin:10px 0 0">让球数加到主队比分上：-1 表示主队先让一球。' +
-      '推荐线取模型公平让球线最近的整数让球。</p>';
+      '推荐线取模型公平让球线最近的整数让球。公平赔率 = 1 ÷ 概率（无抽水理论值）；' +
+      '竞彩参考 = 公平赔率 × 胜平负卡片里的「竞彩返还率」（默认 70%）。' +
+      '官方赔率高于参考说明水位好于该档平均，要正期望仍需高于公平赔率。</p>';
   }
 
   function goalsTable(d) {
@@ -1604,13 +1816,16 @@
         '<td class="strong mono">' + (r.k === '7+' ? '7+ 球' : r.k + ' 球') + '</td>' +
         '<td><span class="goal-track"><i style="width:' + w.toFixed(1) + '%"></i></span></td>' +
         '<td class="mono strong">' + pct(r.p) + '</td>' +
-        '<td class="mono">' + odd(r.fair) + '</td>' +
+        '<td class="mono">' + odd(r.fair) +
+          '<div class="fair-ref" data-fair="' + fairAttr(r.fair) + '">' +
+          esc(refText(r.fair)) + '</div></td>' +
       '</tr>';
     }).join('');
     return '<div class="table-wrap"><table class="data">' +
-      '<thead><tr><th>选项</th><th>概率分布</th><th>概率</th><th>公平赔率</th></tr></thead>' +
+      '<thead><tr><th>选项</th><th>概率分布</th><th>概率</th><th>公平 / 竞彩参考</th></tr></thead>' +
       '<tbody>' + body + '</tbody></table></div>' +
-      '<p class="card-note" style="margin:10px 0 0">竞彩总进球数共 8 个选项，总进球 7 球及以上统一按 7+ 结算。</p>';
+      '<p class="card-note" style="margin:10px 0 0">竞彩总进球数共 8 个选项，总进球 7 球及以上统一按 7+ 结算。' +
+      '公平赔率 = 1 ÷ 概率（无抽水理论值）；竞彩参考 = 公平赔率 × 胜平负卡片里的「竞彩返还率」（默认 70%）。</p>';
   }
 
   function scoreList(d) {
@@ -1686,7 +1901,9 @@
       ['大 1.5 球', pct(h.over15), '半场至少 2 球', 'blue'],
     ].map((x) => '<div class="kpi ' + x[3] + '"><div class="k">' + x[0] + '</div>' +
       '<div class="v">' + x[1] + '</div><div class="s">' + x[2] + '</div></div>').join('');
-    const fair = (k, label) => label + ' ' + pct(o[k].p) + '（公平 ' + odd(o[k].fair) + '）';
+    const fair = (k, label) => label + ' ' + pct(o[k].p) + '（公平 ' + odd(o[k].fair) +
+      ' / <span class="fair-ref" data-fair="' + fairAttr(o[k].fair) + '" data-prefix="参考 ">' +
+      esc(refText(o[k].fair)) + '</span>）';
     return '<div class="half-wrap">' +
       '<div>' +
         '<div class="prob-bar half-bar">' +
@@ -1720,6 +1937,8 @@
         '<span class="hf-k">' + r.key + '</span>' +
         '<span class="hf-p">' + pct(r.p) + '</span>' +
         '<span class="hf-o">' + odd(r.fair) + '</span>' +
+        '<span class="hf-o fair-ref" data-fair="' + fairAttr(r.fair) + '" data-prefix="参考 ">' +
+          esc(refText(r.fair)) + '</span>' +
       '</div>';
     const grid = ['<span class="hf-corner"></span>'];
     ['全场胜', '全场平', '全场负'].forEach((t) => {
@@ -1730,7 +1949,7 @@
       for (let b = 0; b < 3; b++) grid.push(cell(rows[x[1] * 3 + b]));
     });
     return '<div class="hf-grid">' + grid.join('') + '</div>' +
-      '<p class="card-note" style="margin:10px 0 0">每格为「半场 + 全场」：小字为公平赔率。' +
+      '<p class="card-note" style="margin:10px 0 0">每格为「半场 + 全场」：小字为公平赔率与竞彩参考（公平赔率 × 胜平负卡片的返还率）。' +
       '按上半场 ' + pct(hf.share) + '、下半场 ' + pct(1 - hf.share) +
       ' 的进球分配分两段推算，9 项合计 100%。</p>';
   }
@@ -1761,7 +1980,70 @@
     const stParts = [stTxt((d.standings || {}).home), stTxt((d.standings || {}).away)].filter(Boolean);
     if (stParts.length) {
       ps.push('<b>联赛排名：</b>' + stParts.join('；') +
-        '。按真实比赛结果统计的积分榜（只算同联赛内部比赛），详情见「联赛排名」页。');
+        '。按本赛季真实比赛结果统计的积分榜（只算同联赛内部比赛），与「联赛排名」页的全量累计口径不同，详情见「联赛排名」页。');
+    }
+
+    // 换血信号（近 5 场 vs 此前变化显著）：只提示 + 一键调短半衰期，不自动改模型
+    const fsh = d.formShift || {};
+    const shParts = [];
+    [['home', fsh.home], ['away', fsh.away]].forEach((x) => {
+      const s = x[1];
+      if (!s || !s.sig) return;
+      const bits = [];
+      if (Math.abs(s.gfDelta) >= 0.5) {
+        bits.push('场均进球 ' + num(s.prevGf) + '→' + num(s.recentGf) +
+          '（' + (s.gfDelta > 0 ? '+' : '') + num(s.gfDelta) + '）');
+      }
+      if (Math.abs(s.gaDelta) >= 0.5) {
+        bits.push('场均失球 ' + num(s.prevGa) + '→' + num(s.recentGa) +
+          '（' + (s.gaDelta > 0 ? '+' : '') + num(s.gaDelta) + '）');
+      }
+      shParts.push(esc(s.team) + '近 ' + s.n + ' 场对比此前 ' + s.prevN + ' 场：' + bits.join('、'));
+    });
+    if (shParts.length) {
+      const hl = Number(m.halfLife) || 120;
+      ps.push('<b>换血信号：</b>' + shParts.join('；') +
+        '。变化超出正常波动，可能经历换帅、主力更替或伤病回归。模型按 ' + hl +
+        ' 天半衰期统一加权，旧比赛仍占一定权重：若判断该队确实大换血，可调短半衰期让近期比赛主导' +
+        (hl > 60
+          ? ' <button class="rf-btn sum-act" type="button" data-act="hl-short">把半衰期调到 60 天重算</button>' +
+            '（全局设置，会影响所有分析，可用左侧滑块随时调回 120）。'
+          : '（当前半衰期 ' + hl + ' 天已较短）。') +
+        '实证上对这类球队自动降权旧数据没有稳定增益（见 README「模型原理」第三层补充 4），所以不自动改模型。');
+    }
+
+    // 特殊场景：杯赛 / 保级动机（模型不自动改 λ，给出提示 + 一键预设折算）
+    const scn = d.scenario || {};
+    if (scn.isCupName || scn.crossLeague || scn.lastCup) {
+      const bits = [];
+      if (scn.isCupName) bits.push('本场赛事「' + esc(scn.league) + '」是杯赛');
+      if (scn.crossLeague) {
+        bits.push('跨联赛对阵（' + esc(f.homeLeague || '未分配') + ' vs ' +
+          esc(f.awayLeague || '未分配') + '，多为欧战 / 杯赛）');
+      } else if (!bits.length && scn.lastCup) {
+        bits.push('两队最近一次交手来自杯赛');
+      }
+      ps.push('<b>杯赛动机：</b>' + bits.join('；') +
+        '。模型按常规实力计算，不内建赛制与轮换动机：两回合制首回合双方通常偏谨慎' +
+        '（可勾「杯赛首回合」），次回合总比分落后者会压上（落后者勾「次回合落后搏命」，' +
+        '领先者勾「次回合领先守成」）；单场淘汰注意加时 / 点球与轮换。');
+    }
+    const rel = scn.relegation || {};
+    const relParts = [];
+    [['home', rel.home], ['away', rel.away]].forEach((x) => {
+      const r = x[1];
+      if (!r) return;
+      let t = esc(r.team) + '在' + esc(r.league) + '排第 ' + r.rank + '/' + r.total + '，处于降级区';
+      if (r.gapToSafe != null) t += '（距安全区 ' + r.gapToSafe + ' 分）';
+      t += '，已赛 ' + r.played + ' 场' + (r.late ? '，赛季后段保级压力大' : '，赛季尚早');
+      relParts.push(t +
+        ' <button class="rf-btn sum-act" type="button" data-act="adj-quick" data-side="' + x[0] +
+        '" data-id="releg">' + (x[0] === 'home' ? '给主队' : '给客队') + '勾选「保级生死战」</button>');
+    });
+    if (relParts.length) {
+      ps.push('<b>保级压力：</b>' + relParts.join('；') +
+        '（名次按本赛季积分榜统计）。模型不会自动给保级动力加成，需要时用按钮或左侧「保级生死战」' +
+        '预设折算，可随时取消。');
     }
 
     const scH = (d.schedule || {}).home, scA = (d.schedule || {}).away;
@@ -1777,6 +2059,13 @@
     }
 
     const avgGap = L.total - (m.leagueAvg || 0);
+    ps.push('<b>比赛内事件：</b>模型只用赛前信息，不预测也来不及在赛中重算红牌、点球。' +
+      '五联赛 2026-27 样本（656 场）里 16.0% 的场次出现红牌：主队被罚下时主胜率从 45% 降到 30%（场均 1.15 : 1.87），' +
+      '客队被罚下时主胜率升到 70%（场均 2.35 : 0.87）；但用队史红黄牌率与裁判红牌率做滚动预测，验证 AUC 只有 0.52（≈随机），' +
+      '所以不会进模型。比赛中出现红牌 / 点球后，本页赛前概率与 EV 应视为失效：需要粗估时给被罚下一方勾左侧' +
+      '「少打一人（红牌）」预设（进球 ×0.67 / 失球 ×1.40，整场平均口径）；已开赛 / 结束的比赛，「赛前情报」卡片会列出 ' +
+      'FotMob 的红牌与点球事件（实证见 README「模型原理」第三层补充 5）。');
+
     ps.push('<b>进球格局：</b>模型给出 ' + num(L.home) + ' : ' + num(L.away) + '，合计 <b>' +
       num(L.total) + '</b> 球，' +
       (avgGap > 0.3 ? '明显高于' : avgGap > 0.1 ? '略高于'
@@ -1805,8 +2094,30 @@
       pct(v.goalPick.p) + '）；半全场最可能 ' + v.halfFullPick.key + '（' +
       pct(v.halfFullPick.p) + '），双方都进球 ' + pct(d.btts.p) + '。');
 
-    if (f.homeLeague && f.awayLeague && f.homeLeague !== f.awayLeague) {
-      const ls = f.leagueStrength || {};
+    const ls = f.leagueStrength || {};
+    if (f.unknownSide) {
+      const sideTxt = f.unknownSide === 'home' ? '主队' : '客队';
+      const unkTeam = f.unknownSide === 'home' ? f.home : f.away;
+      const knownLg = f.unknownSide === 'home' ? f.awayLeague : f.homeLeague;
+      const knownS = f.unknownSide === 'home' ? ls.away : ls.home;
+      const us = Number(f.unknownStrength);
+      let lgTxt = '<b>联赛修正：</b>' + esc(unkTeam) + '（' + sideTxt + '）未分配联赛，按虚拟强度 ' +
+        (isFinite(us) ? num(us, 2) : '0.65') + ' 计';
+      if (knownLg) {
+        lgTxt += '，与 ' + esc(knownLg) +
+          (knownS != null && isFinite(Number(knownS)) ? '（当前强度 ' + num(knownS, 2) + '）' : '') +
+          ' 属跨联赛对阵';
+      }
+      lgTxt += '，进球期望已按强度比 ×' + num(f.leagueRatio, 3) + ' 修正';
+      lgTxt += f.leagueDynamic
+        ? '。强度按 ' + (f.leagueGames || 0) + ' 场跨联赛比赛动态校准（未分配球队按虚拟联赛参与），随数据自动更新；可在「联赛」页给未分配球队补上联赛。'
+        : '。当前用固定强度（虚拟强度默认 0.65，可在「联赛」页给球队分配联赛）。';
+      ps.push(lgTxt);
+    } else if (!f.homeLeague && !f.awayLeague) {
+      const us = Number(f.unknownStrength);
+      ps.push('<b>联赛修正：</b>两队都未分配联赛，按同一虚拟强度 ' +
+        (isFinite(us) ? num(us, 2) : '0.65') + ' 计，强度自动抵消，预测只由两队实力决定；可在「联赛」页给球队分配联赛。');
+    } else if (f.homeLeague && f.awayLeague && f.homeLeague !== f.awayLeague) {
       let lgTxt = '<b>联赛修正：</b>' + esc(f.homeLeague) + ' vs ' + esc(f.awayLeague) + ' 属跨联赛对阵';
       if (ls.home != null && ls.away != null) {
         lgTxt += '（当前强度 ' + num(ls.home, 2) + ' : ' + num(ls.away, 2) + '）';
@@ -1882,42 +2193,141 @@
       '想提高准确率，优先补数据、调「赛前修正」，再考虑改模型参数。</p>';
   }
 
+  // ---------------------------------------------------------------- 市场抽水 / 返还率
+  // 三项官方赔率齐全时反推返还率：R = 1 / Σ(1/赔率)，去水概率 = (1/赔率) / Σ(1/赔率) = R / 赔率
+  function marketRate() {
+    const vals = ['home', 'draw', 'away'].map((k) => parseFloat(state.odds['1x2:' + k]));
+    if (!vals.every((v) => isFinite(v) && v > 1)) return null;
+    const inv = vals.map((v) => 1 / v);
+    const sum = inv.reduce((a, b) => a + b, 0);
+    if (!(sum > 1e-9)) return null;
+    const rate = 1 / sum;
+    return { rate: rate, vig: 1 - rate, probs: inv.map((x) => x / sum), odds: vals };
+  }
+
+  function payoutFrac() {
+    const r = Number(state.payoutRate);
+    return isFinite(r) && r > 0 && r <= 100 ? r / 100 : 0.7;
+  }
+
+  function fairAttr(fairs) {
+    return (Array.isArray(fairs) ? fairs : [fairs])
+      .map((f) => (f == null || !isFinite(f) ? '' : Number(f))).join(',');
+  }
+
+  // 公平赔率 → 竞彩参考（官方抽水后的典型赔率 = 公平赔率 × 返还率）
+  function refText(fairs, prefix) {
+    const rr = payoutFrac();
+    const list = (Array.isArray(fairs) ? fairs : [fairs])
+      .map((f) => (f == null || !isFinite(f) ? '—' : odd(Number(f) * rr)));
+    return (prefix || '参考 ') + list.join(' / ');
+  }
+
+  // 返还率变化后只更新对应节点，不必重算后端
+  function paintRefOdds() {
+    $$('.fair-ref').forEach((el) => {
+      const vals = String(el.dataset.fair || '').split(',').map((x) => {
+        const v = parseFloat(x);
+        return isFinite(v) ? v : null;
+      });
+      if (!vals.some((v) => v != null)) return;
+      el.textContent = refText(vals, el.dataset.prefix || '参考 ');
+    });
+    const out = $('#payoutVigOut');
+    if (out) out.textContent = pct(1 - payoutFrac());
+    const inp = $('#payoutRate');
+    if (inp && document.activeElement !== inp) inp.value = String(state.payoutRate);
+    const sync = $('#rateSync');
+    const mk = marketRate();
+    if (sync) {
+      sync.hidden = !mk;
+      if (mk) {
+        sync.textContent = '套用反推值 ' + pct(mk.rate);
+        sync.disabled = false;
+      }
+    }
+  }
+
+  function syncPayoutRate() {
+    const mk = marketRate();
+    if (!mk) { toast('先填齐主胜 / 平 / 客胜三项官方赔率', true); return; }
+    state.payoutRate = Math.min(100, Math.round(mk.rate * 1000) / 10);
+    try { localStorage.setItem('footdad.payoutRate', String(state.payoutRate)); } catch (err) { /* 忽略 */ }
+    const inp = $('#payoutRate');
+    if (inp) inp.value = String(state.payoutRate);
+    paintRefOdds();
+    toast('竞彩返还率已设为 ' + state.payoutRate + '%（由胜平负三项赔率反推），其它玩法参考赔率同步更新');
+  }
+
+  function marketMetaHtml(mk) {
+    if (!mk) {
+      return '<span class="dim">填齐主胜 / 平 / 客胜三项官方赔率后，自动反推返还率并显示「去水概率」' +
+        '（= (1/赔率) ÷ Σ(1/赔率)，把抽水按比例扣掉）；EV 直接用官方赔率算，已经包含抽水。</span>';
+    }
+    const gaps = ['home', 'draw', 'away'].map((k, i) => {
+      const g = ((state.prob[k] == null ? 0 : state.prob[k]) - mk.probs[i]) * 100;
+      return (g >= 0 ? '+' : '') + g.toFixed(1);
+    });
+    return '<span class="rate-pill">市场返还率 <b>' + pct(mk.rate) + '</b></span>' +
+      '<span class="rate-pill">抽水 <b>' + pct(mk.vig) + '</b></span>' +
+      '<span class="rate-pill">模型−去水概率（主/平/客） <b>' + gaps.join(' / ') + '</b> pp</span>' +
+      '<div class="odds-meta-note">去水概率 = (1/赔率) ÷ Σ(1/赔率)，即把抽水按比例扣掉后的市场真实概率；' +
+      'EV 仍按官方赔率直接算（p × 赔率 − 1，已含抽水），官方赔率高于公平赔率才是正期望。</div>';
+  }
+
   // ---------------------------------------------------------------- 购入建议
   function adviceRows(d) {
     const o = d.outcomes;
-    return [['home', '主胜'], ['draw', '平局'], ['away', '客胜']].map((x) => {
+    const mk = marketRate();
+    return [['home', '主胜'], ['draw', '平局'], ['away', '客胜']].map((x, i) => {
       const raw = parseFloat(state.odds['1x2:' + x[0]]);
       const p = o[x[0]].p;
       const has = isFinite(raw) && raw > 1;
       const ev = has ? p * raw - 1 : null;
       return { key: x[0], label: x[1], p: p, fair: o[x[0]].fair,
-               odds: has ? raw : null, ev: ev, kel: has ? Math.max(0, ev / (raw - 1)) : 0 };
+               odds: has ? raw : null, ev: ev, kel: has ? Math.max(0, ev / (raw - 1)) : 0,
+               mkt: mk ? mk.probs[i] : null };
     });
   }
 
   function adviceHtml(d) {
     const v = d.verdict, f = d.fixture;
     const rows = adviceRows(d);
+    const mk = marketRate();
     const withOdds = rows.filter((r) => r.odds != null);
     const bets = rows.filter((r) => r.ev != null && r.ev > 0.02).sort((a, b) => b.ev - a.ev);
 
     let pick;
     if (!withOdds.length) {
-      pick = '<span class="dim">还没填市场赔率</span>：把「胜平负」表里的赔率填上，这里会自动判断价值和注码。' +
+      pick = '<span class="dim">还没填市场赔率</span>：把竞彩官方赔率填进「胜平负」表，这里会自动判断价值和注码。' +
         '当前公平赔率 主胜 ' + odd(d.outcomes.home.fair) + ' / 平 ' + odd(d.outcomes.draw.fair) +
-        ' / 客胜 ' + odd(d.outcomes.away.fair) + '，市场赔率高于它才有正期望。';
+        ' / 客胜 ' + odd(d.outcomes.away.fair) + ' 是模型理论值（无抽水）；' +
+        '填齐三项还会自动反推返还率、显示去水后市场概率。官方赔率高于公平赔率才是正期望。';
     } else if (bets.length) {
       const stake = Math.max(0.2, Math.min(2, (bets[0].kel * 100) / 4));
       pick = '推荐 <b class="adv-pos">' + bets[0].label + ' @ ' + num(bets[0].odds) + '</b>' +
         '（EV +' + (bets[0].ev * 100).toFixed(1) + '%）· 1/4 凯利 ≈ <b>' + num(stake, 1) + '%</b> 仓位';
     } else {
-      pick = '三项期望都不为正，<b>建议观望</b>，等市场赔率变好再进。';
+      pick = '三项期望都不为正，<b>建议观望</b>，等市场赔率变好再进。' +
+        (mk ? '（当前返还率 ' + pct(mk.rate) + '、抽水 ' + pct(mk.vig) + '，官方赔率要跑赢抽水才算正期望）' : '');
     }
+
+    const rateLine = mk
+      ? '<div class="adv-rate">市场返还率 <b>' + pct(mk.rate) + '</b>（抽水 ' + pct(mk.vig) + '）· 去水后市场概率 ' +
+        rows.map((r) => r.label + ' ' + pct(r.mkt)).join(' / ') +
+        '<br>模型 − 市场去水：' +
+        rows.map((r) => r.label + ' ' + signed((r.p - r.mkt) * 100, 1) + 'pp').join(' / ') +
+        '。模型高于去水概率说明比市场更看好这一项；EV 正仍需官方赔率高于公平赔率。</div>'
+      : '<div class="adv-rate dim">填齐主胜 / 平 / 客胜三项官方赔率，即可在这里看到市场返还率、抽水比例与去水后概率；' +
+        'EV 直接按官方赔率计算，已经包含抽水，填几项都能算。</div>';
 
     const list = rows.map((r) =>
       '<div class="adv-row' + (r.ev != null && r.ev > 0.02 ? ' is-value' : '') + '">' +
         '<span class="adv-k">' + r.label + '</span>' +
-        '<span class="adv-p">' + pct(r.p) + '</span>' +
+        '<span class="adv-p" title="模型概率' + (r.mkt != null ? '；市场去水概率 ' + pct(r.mkt) : '') + '">' +
+          pct(r.p) +
+          (r.mkt != null ? '<i class="adv-mp">去水 ' + pct(r.mkt) + '</i>' : '') +
+        '</span>' +
         '<span class="adv-fair">公平 ' + odd(r.fair) + '</span>' +
         '<span class="adv-mkt">' + (r.odds != null ? '@' + num(r.odds) : '—') + '</span>' +
         '<span class="adv-ev ' + (r.ev == null ? 'dim' : (r.ev > 0.02 ? 'pos' : r.ev > 0 ? 'mid' : 'neg')) + '">' +
@@ -1925,6 +2335,7 @@
       '</div>').join('');
 
     return '<div class="adv-pick">' + pick + '</div>' +
+      rateLine +
       '<div class="adv-list">' + list + '</div>' +
       '<p class="adv-note">竞彩让球：推荐 <b>' + esc(f.home) + ' ' + fmtLine(v.hcapPick.line) +
         '</b>（让胜 ' + pct(v.hcapPick.pWin) + ' / 让平 ' + pct(v.hcapPick.pDraw) +
@@ -1932,7 +2343,8 @@
       '<p class="adv-note">竞彩总进球：最可能 <b>' + String(v.goalPick.k) + ' 球</b>（' +
         pct(v.goalPick.p) + '，公平 ' + odd(v.goalPick.fair) + '）；半全场最可能 <b>' +
         v.halfFullPick.key + '</b>（' + pct(v.halfFullPick.p) + '）。</p>' +
-      '<p class="adv-note dim">EV 为正才有下注价值；仓位按 1/4 凯利，单场别超过总资金 2%。模型不含伤停、轮换等即时信息。</p>';
+      '<p class="adv-note dim">EV 直接用官方赔率算（p × 赔率 − 1，已包含抽水），为正才有下注价值；' +
+      '仓位按 1/4 凯利，单场别超过总资金 2%。模型不含伤停、轮换等即时信息。</p>';
   }
 
   function adviceBlock(d) {
@@ -1955,41 +2367,64 @@
     return { ev: ev, kelly: Math.max(0, ev / (v - 1)) };
   }
 
-  function paintEv(input) {
-    const tr = input.closest('tr');
-    if (!tr) return;
-    const evCell = tr.querySelector('.ev-cell');
-    if (!evCell) return;
-    const kCell = tr.querySelector('.kelly-cell');
-    const raw = parseFloat(input.value);
-    const res = isFinite(raw) ? computeEv(input.dataset.key, raw) : null;
-    if (!res) {
-      evCell.textContent = '—';
-      evCell.className = 'ev-cell dim';
-      evCell.title = '';
-      if (kCell) { kCell.textContent = '—'; kCell.className = 'kelly-cell dim'; }
-      tr.classList.remove('is-value');
-      return;
-    }
-    const good = res.ev > 0.02;
-    evCell.textContent = (res.ev >= 0 ? '+' : '') + (res.ev * 100).toFixed(1) + '%' + (good ? ' ●' : '');
-    evCell.className = 'ev-cell mono ' + (res.ev > 0 ? 'pos' : res.ev < 0 ? 'neg' : 'dim');
-    evCell.title = '每 1 单位注码的期望收益';
-    if (kCell) {
-      kCell.textContent = (res.kelly * 100).toFixed(1) + '%';
-      kCell.className = 'kelly-cell mono ' + (res.kelly > 0 ? 'strong' : 'dim');
-    }
-    tr.classList.toggle('is-value', good);
+  // 重画胜平负整张表：EV / 凯利、去水概率、返还率信息与各玩法参考赔率
+  function paintOdds() {
+    const mk = marketRate();
+    const keys = ['home', 'draw', 'away'];
+    $$('#view-analysis tr[data-outcome]').forEach((tr) => {
+      const key = tr.dataset.outcome;
+      const idx = keys.indexOf(key);
+      const input = tr.querySelector('.odds-input');
+      const evCell = tr.querySelector('.ev-cell');
+      const kCell = tr.querySelector('.kelly-cell');
+      const mvCell = tr.querySelector('.mv-cell');
+      const p = state.prob[key];
+      if (mvCell) {
+        if (mk && idx >= 0 && p != null) {
+          const pm = mk.probs[idx];
+          const gap = (p - pm) * 100;
+          mvCell.textContent = '去水 ' + pct(pm);
+          mvCell.className = 'mv-cell mono ' + (gap > 0 ? 'pos' : '');
+          mvCell.title = '市场去水概率 ' + pct(pm) + '（返还率 ' + pct(mk.rate) + '）；模型 ' +
+            pct(p) + '，差 ' + (gap >= 0 ? '+' : '') + gap.toFixed(1) + ' 个百分点';
+        } else {
+          mvCell.textContent = '去水 —';
+          mvCell.className = 'mv-cell mono dim';
+          mvCell.title = '填齐三项官方赔率后显示扣除抽水后的市场概率';
+        }
+      }
+      if (!evCell) return;
+      const raw = input ? parseFloat(input.value) : NaN;
+      const res = isFinite(raw) ? computeEv('1x2:' + key, raw) : null;
+      if (!res) {
+        evCell.textContent = '—';
+        evCell.className = 'ev-cell dim';
+        evCell.title = '';
+        if (kCell) { kCell.textContent = '—'; kCell.className = 'kelly-cell dim'; }
+        tr.classList.remove('is-value');
+        return;
+      }
+      const good = res.ev > 0.02;
+      evCell.textContent = (res.ev >= 0 ? '+' : '') + (res.ev * 100).toFixed(1) + '%' + (good ? ' ●' : '');
+      evCell.className = 'ev-cell mono ' + (res.ev > 0 ? 'pos' : res.ev < 0 ? 'neg' : 'dim');
+      evCell.title = '每 1 单位注码的期望收益（按官方赔率算，已含抽水）';
+      if (kCell) {
+        kCell.textContent = (res.kelly * 100).toFixed(1) + '%';
+        kCell.className = 'kelly-cell mono ' + (res.kelly > 0 ? 'strong' : 'dim');
+      }
+      tr.classList.toggle('is-value', good);
+    });
+    const box = $('#oddsMeta');
+    if (box) box.innerHTML = marketMetaHtml(mk);
+    paintRefOdds();
   }
 
   function restoreOdds() {
     $$('.odds-input').forEach((el) => {
       const v = state.odds[el.dataset.key];
-      if (v) {
-        el.value = v;
-        paintEv(el);
-      }
+      if (v) el.value = v;
     });
+    paintOdds();
   }
 
   // ---------------------------------------------------------------- 联赛
@@ -2120,7 +2555,9 @@
         '<p class="card-note" style="margin:10px 0 0">强度是相对的（0.20 ~ 2.00）：' +
           '英超 1.00、荷甲 0.87 时，英超球队对荷甲球队的进球期望放大 1.15 倍；' +
           '同一联赛内部对阵不受影响。默认值参考现实欧战水平。' +
-          '开启「分析时按数据动态校准」后，每次分析都用跨联赛对阵自动更新强度' +
+          '未分配联赛的球队按虚拟强度 0.65 计（时间前向验证已知联赛球队平均占优），' +
+          '与已分配球队对阵时同样折算；两队都未分配则自动抵消。' +
+          '开启「分析时按数据动态校准」后，每次分析都用跨联赛对阵（含未分配虚拟联赛）自动更新强度' +
           '（以现实值为锚、最多 ±10%，随数据变化重算）；' +
           '也可以点「按数据校准」把结果填进表格，确认后保存为固定值。</p>' +
         (state.leagueFitNote
@@ -2303,7 +2740,7 @@
         (r.crossOverall != null ? num(r.crossOverall) : '—') + '</span>' +
       '<span class="num ref" title="参考综合 = 综合 ' + num(r.overall) +
         ' × 赛程含金量 ' + num(r.sos, 2) + ' × 样本可信度 ' + num(r.trust, 2) +
-        '（含金量 = 对手联赛强度均值，未分配联赛对手按 0.45 计；可信度 = 场次 ÷ (场次 + 6)。' +
+        '（含金量 = 对手联赛强度均值，未分配联赛对手按虚拟强度 0.65 计；可信度 = 场次 ÷ (场次 + 6)。' +
         '对低级别对手刷出的高指数与场次很少的小样本都会在这个口径下被压低）">' +
         num(r.refOverall) + '</span>' +
     '</div>';
@@ -2361,7 +2798,7 @@
       : s.key === 'crossOverall'
         ? '<p class="card-note" style="margin:12px 0 0">跨联综合 = 综合 × 该队所在联赛的强度（英超 = 1.00 基准；开启动态校准时用校准后的值）。用于跨联赛对比；「—」表示未分配联赛，不参与这个口径的排序。</p>'
         : s.key === 'refOverall'
-          ? '<p class="card-note" style="margin:12px 0 0">参考综合 = 综合 × 赛程含金量 × 样本可信度，默认排序用它。含金量 = 对手联赛强度均值（未分配联赛的草根/地区联赛对手按 0.45 计）；可信度 = 场次 ÷ (场次 + 6)。杯赛里对低级别队刷出的大胜、以及只有一两场比赛的小样本，都不会再把球队顶到前面。</p>'
+          ? '<p class="card-note" style="margin:12px 0 0">参考综合 = 综合 × 赛程含金量 × 样本可信度，默认排序用它。含金量 = 对手联赛强度均值（未分配联赛对手按虚拟强度 0.65 计）；可信度 = 场次 ÷ (场次 + 6)。杯赛里对低级别队刷出的大胜、以及只有一两场比赛的小样本，都不会再把球队顶到前面。</p>'
           : '';
 
     $('#view-rank').innerHTML =
@@ -2657,7 +3094,7 @@
         (m.note ? '<em>' + esc(m.note) + '</em>' : '') + '</div>' +
       scoreHtml +
       '<button class="fx-go' + (can ? '' : ' is-off') + '" type="button" data-act="fx-analyze"' +
-        ' data-h="' + esc(m.home) + '" data-a="' + esc(m.away) + '"' +
+        ' data-h="' + esc(m.home) + '" data-a="' + esc(m.away) + '" data-lg="' + esc(m.league || '') + '"' +
         (can ? '' : ' disabled') + ' title="' +
         (can ? '用模型分析这场' : '数据库里没有这两支球队') + '">分析</button>' +
       '<button class="fx-del" type="button" data-act="fx-del" data-id="' + esc(m.id || '') +
@@ -2717,7 +3154,7 @@
     if (!ok.length) { box.innerHTML = ''; return; }
     box.innerHTML = '<span class="hh-quick-lab">快速分析</span>' + ok.map((m) =>
       '<button class="hh-chip" type="button" data-act="fx-analyze" data-h="' + esc(m.home) +
-        '" data-a="' + esc(m.away) + '">' + esc(m.home) + ' <i>vs</i> ' + esc(m.away) + '</button>'
+        '" data-a="' + esc(m.away) + '" data-lg="' + esc(m.league || '') + '">' + esc(m.home) + ' <i>vs</i> ' + esc(m.away) + '</button>'
     ).join('');
   }
 
@@ -2837,7 +3274,7 @@
     paintHomePl();
   }
 
-  function homeAnalyze(h, a) {
+  function homeAnalyze(h, a, league) {
     if (h == null) h = ($('#hhHome').value || '').trim();
     if (a == null) a = ($('#hhAway').value || '').trim();
     if (!h || !a) { toast('主队和客队都要选', true); return; }
@@ -2852,6 +3289,7 @@
     }
     state.params.home = h;
     state.params.away = a;
+    state.params.matchLeague = league || '';   // 对阵表带入赛事名（杯赛识别用）
     const hi = $('#homeInput');
     const ai = $('#awayInput');
     if (hi) hi.value = h;
@@ -3276,6 +3714,7 @@
     if (!d) return;
     state.params.home = d.a.team;
     state.params.away = d.b.team;
+    state.params.matchLeague = '';
     const hi = $('#homeInput');
     const ai = $('#awayInput');
     if (hi) hi.value = d.a.team;
@@ -4071,14 +4510,14 @@
       '<div class="toolbar">' +
         '<div class="field"><label>起始日期（留空 = 最后 1/4 场）</label>' +
           '<input id="btStart" placeholder="YYYY-MM-DD" style="width:150px"></div>' +
-        '<div class="field"><label>回测场次上限</label>' +
+        '<div class="field"><label>回测场次（留出期内均匀抽样）</label>' +
           '<input id="btMax" type="number" min="10" max="300" step="10" value="50" style="width:100px"></div>' +
         '<button class="btn" id="btRun">开始回测</button>' +
-        '<span class="card-note" style="margin-left:auto">逐场只用「该场之前」的数据重训，无未来信息泄漏</span>' +
+        '<span class="card-note" style="margin-left:auto">逐场只用「该场之前」的数据重训，无未来信息泄漏；默认 50 场在留出期内按时间均匀抽样</span>' +
       '</div>' +
       '<div id="btBody"><div class="empty"><span class="big">↻</span>' +
         '<div>点击「开始回测」验证模型是否有预测能力</div>' +
-        '<div style="font-size:11.5px">场次越多耗时越长，建议先跑 50 场</div></div></div>';
+        '<div style="font-size:11.5px">场次越多耗时越长，建议先跑 50 场；抽样覆盖整个留出期</div></div></div>';
 
     $('#btRun').addEventListener('click', runBacktest);
   }
@@ -4154,13 +4593,19 @@
       '</tr>').join('');
 
     const label = ['主胜', '平局', '客胜'];
-    const expNames = Object.keys((r.experts && r.experts.markets) || {})
-      .filter((k) => r.experts.markets[k] === 'expert')
+    const expMk = (r.experts && r.experts.markets) || {};
+    const expNames = Object.keys(expMk).filter((k) => expMk[k] === 'expert')
       .map((k) => EXP_LABELS[k] || k);
+    const aiNames = Object.keys(expMk).filter((k) => expMk[k] === 'ai')
+      .map((k) => EXP_LABELS[k] || k);
+    const layerBits = [];
+    if (expNames.length) layerBits.push('市场专家 ' + expNames.join('、'));
+    if (aiNames.length) layerBits.push('AI 融合 ' + aiNames.join('、'));
     const expNote = (r.experts && r.experts.applied)
-      ? '<p class="card-note" style="margin:-2px 0 12px">市场专家：' +
-        (expNames.length ? '已启用 ' + expNames.join('、') : '全部保持矩阵') +
-        ' · 默认回测区间与专家验证期对齐（样本外）；把起始日期改早可能偏乐观</p>'
+      ? '<p class="card-note" style="margin:-2px 0 12px">叠加层：' +
+        (layerBits.length ? '已启用 ' + layerBits.join('；') : '全部市场保持矩阵输出') +
+        '。注意：回测逐场只用该场之前的数据重训底层模型，但专家 / AI 叠加层使用当前已训练好的参数（覆盖其训练段），并非严格样本外；' +
+        '场次在留出期内按时间均匀抽样，覆盖整个区间。</p>'
       : '';
     const rows = r.records.map((x) => {
       const hit = x.pick === x.actual;
@@ -4219,6 +4664,7 @@
       state.params.dataFile = res.dataset ? res.dataset.file : state.params.dataFile;
       state.params.home = '';
       state.params.away = '';
+      state.params.matchLeague = '';
       fillDatasetSelect();
       $('#datasetSelect').value = state.params.dataFile;
       await runAnalysis();
@@ -4526,7 +4972,7 @@
       const btn = e.target.closest('[data-act]');
       if (!btn) return;
       const act = btn.dataset.act;
-      if (act === 'fx-analyze') homeAnalyze(btn.dataset.h, btn.dataset.a);
+      if (act === 'fx-analyze') homeAnalyze(btn.dataset.h, btn.dataset.a, btn.dataset.lg || '');
       else if (act === 'fx-refetch') loadHomeFx();
       else if (act === 'fx-save') saveFxManual();
       else if (act === 'fx-del') deleteFxManual(btn.dataset.id);
@@ -4705,10 +5151,30 @@
 
     $('#view-analysis').addEventListener('input', (e) => {
       const el = e.target;
+      if (el.id === 'payoutRate') {
+        const v = parseFloat(el.value);
+        if (isFinite(v) && v >= 10 && v <= 100) {
+          state.payoutRate = v;
+          try { localStorage.setItem('footdad.payoutRate', String(v)); } catch (err) { /* 忽略 */ }
+          paintRefOdds();
+        }
+        return;
+      }
       if (!el.classList || !el.classList.contains('odds-input')) return;
       state.odds[el.dataset.key] = el.value;
-      paintEv(el);
+      paintOdds();
       if (el.dataset.key.indexOf('1x2:') === 0) renderAdvice();
+    });
+    $('#view-analysis').addEventListener('change', (e) => {
+      const el = e.target;
+      if (el.id !== 'payoutRate') return;
+      let v = parseFloat(el.value);
+      if (!isFinite(v)) v = 70;
+      v = Math.max(10, Math.min(100, v));
+      state.payoutRate = v;
+      try { localStorage.setItem('footdad.payoutRate', String(v)); } catch (err) { /* 忽略 */ }
+      el.value = String(v);
+      paintRefOdds();
     });
 
     $('#view-analysis').addEventListener('click', (e) => {
@@ -4719,6 +5185,9 @@
       else if (act === 'log-save') saveLoggedResult();
       else if (act === 'log-cancel') closeLogForm();
       else if (act === 'form-adj') autoFormAdj(btn.dataset.side);
+      else if (act === 'adj-quick') quickAdjPreset(btn);
+      else if (act === 'hl-short') shortenHalfLife();
+      else if (act === 'rate-sync') syncPayoutRate();
       else if (act === 'intel-load') loadIntel(btn.dataset.force === '1');
       else if (act === 'intel-adj') applyIntelAdj();
       else if (act === 'intel-map-save') saveIntelMap(btn);

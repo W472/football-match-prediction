@@ -129,11 +129,12 @@ def resolve_data(name):
 # 明确属于不同梯队的后缀，不提示（女足/U21 等确实不是同一支队）
 _SQUAD_SUFFIX = ("女足", "u21", "u23", "u20", "u19", "u18", "u17",
                  "b队", "青年队", "预备队", "二队", "后备队")
+_NORM_TEAM_RE = re.compile(r"[\s\.·\-_'\"’（）()\[\]]")
 
 
 def _norm_team_key(name):
     s = str(name or "").strip().lower()
-    return re.sub(r"[\s\.·\-_'\"’（）()\[\]]", "", s)
+    return _NORM_TEAM_RE.sub("", s)
 
 
 def _near_name(a, b):
@@ -149,19 +150,16 @@ def _near_name(a, b):
     return short[i:] == long_[i + 1:]
 
 
-def team_name_reason(a, b, ga=0, gb=0):
-    """看着像同一支队的两种写法就返回原因，否则 None。
-
-    ga/gb 是两队在数据集里的场次数：两字中文队名只差一个字太常见了
-    （里尔/里昂、曼城/曼联、科莫/科隆都是真·不同的队），
-    只有场次悬殊（疑似笔误的那个名字只出现一两场）时才提示。
-    """
-    na, nb = _norm_team_key(a), _norm_team_key(b)
+def _pair_reason(na, nb, ga=0, gb=0):
+    """队名已归一化后的相似原因（纯字符串比较，供批量扫描热循环用）。"""
     if not na or not nb:
         return None
     if na == nb:
         return "写法差异"
-    short, long_ = (na, nb) if len(na) <= len(nb) else (nb, na)
+    if len(na) <= len(nb):
+        short, long_ = na, nb
+    else:
+        short, long_ = nb, na
     # 只认前缀包含：「拜仁」vs「拜仁慕尼黑」、「曼城」vs「曼城FC」；
     # 「里昂」vs「洛里昂」这种只是碰巧包含，不当成同一支队。
     if len(short) >= 2 and long_.startswith(short) and len(long_) - len(short) <= 6:
@@ -170,7 +168,7 @@ def team_name_reason(a, b, ga=0, gb=0):
             return None              # 女足/U21 等，确实是不同的队
         return "名字包含"
     if _near_name(na, nb):
-        if min(len(na), len(nb)) >= 3:
+        if len(short) >= 3:
             return "疑似笔误"     # 三个字以上只差一个字，大概率是笔误
         lo, hi = (ga, gb) if ga <= gb else (gb, ga)
         if na[0] == nb[0] and hi >= 4 and lo <= 2 and hi >= 3 * max(lo, 1):
@@ -178,27 +176,59 @@ def team_name_reason(a, b, ga=0, gb=0):
     return None
 
 
+def team_name_reason(a, b, ga=0, gb=0):
+    """看着像同一支队的两种写法就返回原因，否则 None。
+
+    ga/gb 是两队在数据集里的场次数：两字中文队名只差一个字太常见了
+    （里尔/里昂、曼城/曼联、科莫/科隆都是真·不同的队），
+    只有场次悬殊（疑似笔误的那个名字只出现一两场）时才提示。
+    """
+    return _pair_reason(_norm_team_key(a), _norm_team_key(b), ga, gb)
+
+
 def similar_team_pairs(teams, games, limit=12):
     ts = sorted(teams)
     if len(ts) > 1000:               # 极端大数据集不做 O(n²) 检查
         return []
+    # 归一化只做一次（每队一次），双循环内纯字符串比较：
+    # 780 队的 30 万对比较从 ~1 秒降到几十毫秒
+    norms = [_norm_team_key(t) for t in ts]
+    gs = [games.get(t, 0) for t in ts]
     out = []
-    for i in range(len(ts)):
-        for j in range(i + 1, len(ts)):
-            reason = team_name_reason(ts[i], ts[j],
-                                      games.get(ts[i], 0), games.get(ts[j], 0))
+    n = len(ts)
+    for i in range(n):
+        na = norms[i]
+        if not na:
+            continue
+        ta = ts[i]
+        ga = gs[i]
+        for j in range(i + 1, n):
+            reason = _pair_reason(na, norms[j], ga, gs[j])
             if reason:
-                out.append({"a": ts[i], "b": ts[j], "reason": reason,
-                            "aGames": games.get(ts[i], 0),
-                            "bGames": games.get(ts[j], 0)})
+                out.append({"a": ta, "b": ts[j], "reason": reason,
+                            "aGames": ga, "bGames": gs[j]})
     order = {"写法差异": 0, "名字包含": 1, "疑似笔误": 2}
     out.sort(key=lambda p: (order.get(p["reason"], 9),
                             min(p["aGames"], p["bGames"]), p["a"]))
     return out[:limit]
 
 
-# 实力榜含金量折算：未分配联赛的对手（草根/地区联赛）按这个强度计
-OPP_BASE = 0.45
+def name_hints_for(model):
+    """队名相似提醒（实力榜/球队卡共用）：结果挂在模型缓存对象上，只算一次。
+
+    模型缓存按（数据集路径+mtime+超参）命中，数据变了会重新拟合新模型，
+    提醒自然跟着重算，不会有陈旧缓存。
+    """
+    hit = model.get("_name_hints")
+    if hit is None:
+        hit = similar_team_pairs(list(model["attack"]), model["games"])
+        model["_name_hints"] = hit
+    return hit
+
+
+# 实力榜含金量折算：未分配联赛的对手（草根/地区联赛）按这个强度计，
+# 与跨联赛虚拟强度保持一致（见 football_model.UNKNOWN_LEAGUE_STRENGTH）
+OPP_BASE = fm.UNKNOWN_LEAGUE_STRENGTH
 REF_TRUST_K = 6.0                  # 样本可信度收缩：games / (games + K)
 
 
@@ -367,6 +397,8 @@ def archive_backups(keep=12):
 #   强度只影响跨联赛对阵：同联赛对阵时强度自动抵消，预测与之前完全一致
 # ---------------------------------------------------------------------
 LEAGUE_FILE = os.path.join(UPLOAD_DIR, "联赛配置.json")
+# 未分配联赛的虚拟联赛名：只用于动态校准与展示，不写入联赛配置、不进积分榜
+UNKNOWN_LEAGUE = "未分配"
 
 # 默认含金量：以英超 = 1.00 为基准（参考 UEFA 欧战系数与近两年欧战战绩）
 DEFAULT_LEAGUE_STRENGTH = {
@@ -492,6 +524,8 @@ def league_calibrate(ds, model, leagues, teams):
     联赛修正）的期望进球做基线，对每场跨联赛比赛做泊松对数似然拟合，
     估计结果向现实默认值收缩（贝叶斯后验）并最多偏离 ±10%，避免几场
     冷门就把联赛定性。同联赛比赛强度完全抵消，不提供信息。
+    虚拟联赛 UNKNOWN_LEAGUE（未分配球队）以实证虚拟强度 0.65 为参照，同样
+    参与校准，让「已知联赛 vs 未分配」的比赛也能提供信息。
     返回 (strength, report, games, steps)；没有可用样本时抛 ValueError。
     """
     known = set(model["attack"])
@@ -519,10 +553,13 @@ def league_calibrate(ds, model, leagues, teams):
     if len(names) < 2:
         raise ValueError("至少要两个联赛的球队互有对阵才能校准强度")
 
-    # 现实先验：内置默认强度（表里没有的联赛名退回 0.80）
+    # 现实先验：内置默认强度（表里没有的联赛名退回 0.80）；未分配虚拟联赛
+    # 用实证的虚拟强度 0.65 作先验
     prior = {}
     for n in names:
-        prior[n] = math.log(num(DEFAULT_LEAGUE_STRENGTH.get(n, 0.8), 0.8, 0.2, 2.0))
+        base = (fm.UNKNOWN_LEAGUE_STRENGTH if n == UNKNOWN_LEAGUE
+                else DEFAULT_LEAGUE_STRENGTH.get(n, 0.8))
+        prior[n] = math.log(num(base, 0.8, 0.2, 2.0))
 
     # 梯度上升 + 回溯线搜索：保证似然单调不降
     def loglik(lg):
@@ -716,6 +753,87 @@ def build_standings(matches, teams_map, cup_keys=None):
     return {"tables": out, "excluded": excluded}
 
 
+# 特殊场景（动机差异）：杯赛名关键词 + 当前赛季降级区
+CUP_NAME_RE = re.compile(r"(杯|欧联|欧冠|欧协|欧洲|资格赛|附加赛|super\s*cup)", re.I)
+
+
+def current_season_rows(matches, teams_map, cup_keys, league):
+    """某联赛最近一个赛季的积分表（行结构与 build_standings 相同，带 rank）。
+
+    只统计同联赛非杯赛场次，按日期从后往前找空档（>45 天）切出最近赛季。
+    只用于分析页的「联赛排名 / 保级区」——build_standings 是全量累计口径，
+    葡超两个赛季混在一个库里会把上季降级的队混进积分榜。
+    """
+    rows = []
+    for m in matches:
+        if teams_map.get(m["home"]) != league or teams_map.get(m["away"]) != league:
+            continue
+        if (m["date"].isoformat(), m["home"], m["away"],
+                m["hg"], m["ag"]) in cup_keys:
+            continue
+        rows.append(m)
+    if not rows:
+        return []
+    rows.sort(key=lambda m: m["date"])
+    cut = 0
+    for i in range(len(rows) - 1, 0, -1):
+        if (rows[i]["date"] - rows[i - 1]["date"]).days > 45:
+            cut = i
+            break
+    tb = {}
+    for m in rows[cut:]:
+        for team, opp, gf, ga in ((m["home"], m["away"], m["hg"], m["ag"]),
+                                  (m["away"], m["home"], m["ag"], m["hg"])):
+            s = tb.get(team)
+            if s is None:
+                s = tb[team] = {"team": team, "played": 0, "w": 0, "d": 0,
+                                "l": 0, "gf": 0, "ga": 0, "pts": 0}
+            s["played"] += 1
+            s["gf"] += gf
+            s["ga"] += ga
+            if gf > ga:
+                s["w"] += 1
+                s["pts"] += 3
+            elif gf == ga:
+                s["d"] += 1
+                s["pts"] += 1
+            else:
+                s["l"] += 1
+    out = []
+    for s in tb.values():
+        s["gd"] = s["gf"] - s["ga"]
+        s["ppg"] = round(s["pts"] / s["played"], 2) if s["played"] else 0.0
+        out.append(s)
+    out.sort(key=lambda r: (-r["pts"], -r["gd"], -r["gf"], r["team"]))
+    for i, r in enumerate(out, 1):
+        r["rank"] = i
+    return out
+
+
+def relegation_info(rows, team):
+    """球队是否处于联赛降级区；是则返回排名 / 距安全区分差 / 赛季进度，否则 None。
+
+    降级区 = 最后 3 名（总队数 < 12 的小联赛取最后 2 名）；progress 按双循环
+    总轮次 2×(总队数−1) 折算，≥0.6 标 late（赛季后段才是保级生死战）。
+    """
+    total = len(rows) if rows else 0
+    if total < 8:
+        return None
+    row = next((r for r in rows if r["team"] == team), None)
+    if not row:
+        return None
+    zone = 3 if total >= 12 else 2
+    if row["rank"] <= total - zone:
+        return None
+    safe = rows[total - zone - 1] if total > zone else None
+    progress = row["played"] / float(2 * (total - 1)) if total > 1 else 0.0
+    return {"team": team, "rank": row["rank"], "total": total,
+            "played": row["played"], "pts": row["pts"],
+            "gapToSafe": (safe["pts"] - row["pts"]) if safe else None,
+            "progress": round(min(progress, 1.0), 3),
+            "late": progress >= 0.6}
+
+
 def schedule_load(matches, team, ref_date, teams_map):
     """球队截至 ref_date 的赛程负担：近 30/14 天场次、距上一场天数、跨赛(欧战)场次。
 
@@ -778,7 +896,12 @@ def dynamic_league(ds, model, home, away, auto=True):
     auto=True：保存配置里没分配的球队按内置词典自动归位（只在内存生效，
     不改写 联赛配置.json），再用当前数据校准强度；校准结果按数据集、模型
     与配置缓存，数据一变自动重算。校准失败（没有跨联赛样本）退回固定值。
-    auto=False：不自动归位也不校准，完全用保存配置的强度（旧行为）。
+    auto=False：不自动归位也不校准，完全用保存配置的强度。
+
+    未分配联赛的球队按虚拟联赛处理：强度取 fm.UNKNOWN_LEAGUE_STRENGTH
+    （时间前向验证已知联赛球队对这类球队平均占优），与已分配球队交手时
+    同样按强度比折算 λ；homeLeague/awayLeague 保持原始归属（未分配为 None），
+    避免把虚拟联赛带进积分榜、球队卡等展示。
     """
     cfg = load_league_cfg()
     teams_map = dict(cfg["teams"])
@@ -798,31 +921,51 @@ def dynamic_league(ds, model, home, away, auto=True):
             leagues[lg] = DEFAULT_LEAGUE_STRENGTH.get(lg, 0.8)
 
     hl, al = teams_map.get(home), teams_map.get(away)
-    base_h = leagues.get(hl) if hl else None
-    base_a = leagues.get(al) if al else None
+    home_unk, away_unk = hl is None, al is None
+    base_h = leagues.get(hl) if hl else fm.UNKNOWN_LEAGUE_STRENGTH
+    base_a = leagues.get(al) if al else fm.UNKNOWN_LEAGUE_STRENGTH
     strength_now = dict(leagues)      # 配置/默认强度打底，供实力榜折算
+    unknown_side = ("home" if (home_unk and not away_unk) else
+                    "away" if (away_unk and not home_unk) else None)
     info = {"homeLeague": hl, "awayLeague": al, "ratio": 1.0,
             "homeStrength": base_h, "awayStrength": base_a,
             "homeBase": base_h, "awayBase": base_a,
             "dynamic": False, "games": 0, "autoFilled": auto_filled,
+            "unknownSide": unknown_side, "unknownStrength": None,
             "teams": teams_map, "strength": strength_now}
-    if not (hl and al and hl != al):
+    # 两队同属一个联赛自动抵消；两队都未分配时同用虚拟强度，同样抵消
+    if hl == al:
+        if home_unk:
+            info["unknownStrength"] = base_h
         return info
     if not auto:
-        # 关闭动态：不校准，直接用配置里的固定强度
-        if base_h and base_a and base_h > 0 and base_a > 0:
+        # 关闭动态：不校准，直接用配置/默认强度（未分配侧用虚拟强度）
+        if unknown_side == "home":
+            info["unknownStrength"] = base_h
+        elif unknown_side == "away":
+            info["unknownStrength"] = base_a
+        if base_h > 0 and base_a > 0:
             info["ratio"] = max(0.35, min(2.8, base_h / base_a))
         return info
 
+    # 动态校准把未分配球队也纳入虚拟联赛，让「已知 vs 未分配」参与信息更新
+    cal_teams = dict(teams_map)
+    for t in model["attack"]:
+        if t not in cal_teams:
+            cal_teams[t] = UNKNOWN_LEAGUE
+    cal_leagues = dict(leagues)
+    cal_leagues[UNKNOWN_LEAGUE] = fm.UNKNOWN_LEAGUE_STRENGTH
     cfg_sig = hashlib.md5(json.dumps(
-        [sorted(teams_map.items()), sorted(leagues.items())],
+        [sorted(teams_map.items()), sorted(leagues.items()),
+         fm.UNKNOWN_LEAGUE_STRENGTH],
         ensure_ascii=False).encode("utf-8")).hexdigest()
     key = (ds["path"], ds["mtime"], round(model["loglik"], 4), cfg_sig)
     with _LOCK:
         hit = _LEAGUE_CACHE.get(key)
     if hit is None:
         try:
-            strength, _report, games, _steps = league_calibrate(ds, model, leagues, teams_map)
+            strength, _report, games, _steps = league_calibrate(
+                ds, model, cal_leagues, cal_teams)
         except ValueError:
             strength, games = {}, 0
         hit = {"strength": strength, "games": games}
@@ -831,14 +974,24 @@ def dynamic_league(ds, model, home, away, auto=True):
                 _LEAGUE_CACHE.clear()
             _LEAGUE_CACHE[key] = hit
 
-    sh = hit["strength"].get(hl, base_h or 1.0)
-    sa = hit["strength"].get(al, base_a or 1.0)
     if hit["strength"]:
+        sh = (hit["strength"].get(hl, base_h) if hl
+              else hit["strength"].get(UNKNOWN_LEAGUE, base_h))
+        sa = (hit["strength"].get(al, base_a) if al
+              else hit["strength"].get(UNKNOWN_LEAGUE, base_a))
         info["dynamic"] = True
         info["games"] = hit["games"]
         info["homeStrength"] = sh
         info["awayStrength"] = sa
-        info["strength"] = dict(strength_now, **hit["strength"])
+        # 实力榜折算只保留真实联赛；虚拟联赛单列给 unknownStrength
+        real = {k: v for k, v in hit["strength"].items() if k != UNKNOWN_LEAGUE}
+        info["strength"] = dict(strength_now, **real)
+    else:
+        sh, sa = base_h, base_a
+    if unknown_side == "home":
+        info["unknownStrength"] = sh
+    elif unknown_side == "away":
+        info["unknownStrength"] = sa
     if sh > 0 and sa > 0:
         info["ratio"] = max(0.35, min(2.8, sh / sa))
     return info
@@ -888,13 +1041,28 @@ def load_dataset(full):
     return item
 
 
+_CATALOG_BAD = {}               # 解析失败的非比分文件：(path, mtime) → True
+
+
 def dataset_catalog():
     out = []
     for full in scan_files():
         try:
+            mtime = os.path.getmtime(full)
+        except OSError:
+            continue
+        key = (full, mtime)
+        if key in _CATALOG_BAD:
+            continue
+        try:
             out.append(load_dataset(full)["info"])
         except Exception:
-            continue  # 评分文件、模型存档等非比分数据直接跳过
+            # 评分文件、模型存档等非比分数据直接跳过；失败结果按 mtime 缓存，
+            # 不然每次 bootstrap 都要重新读+解析（市场专家-样本.json 有 800KB）
+            if len(_CATALOG_BAD) > 256:
+                _CATALOG_BAD.clear()
+            _CATALOG_BAD[key] = True
+            continue
     return out
 
 
@@ -1102,6 +1270,50 @@ def recent_form(matches, team, n=5):
     }
 
 
+def form_shift(matches, team, n=5, min_prev=5, z_thr=2.0, d_thr=0.5):
+    """最近 n 场对比此前战绩的攻防变化（换帅 / 大换血 / 伤病回归的展示层信号）。
+
+    只做提示与「一键调短半衰期」的触发依据，不自动进模型：时间前向评估里对
+    触发球队的旧数据额外降权没有稳定增益（见 README「模型原理」第三层补充 4）。
+    样本不足（< n + min_prev 场）返回 None。
+    """
+    rows = []
+    for m in matches:
+        if m["home"] == team:
+            rows.append((m["date"], m["hg"], m["ag"]))
+        elif m["away"] == team:
+            rows.append((m["date"], m["ag"], m["hg"]))
+    rows.sort(key=lambda x: x[0])
+    if len(rows) < n + min_prev:
+        return None
+    rec, prev = rows[-n:], rows[:-n]
+
+    def metric(idx):
+        r = [x[idx] for x in rec]
+        p = [x[idx] for x in prev]
+        mr = sum(r) / len(r)
+        mp = sum(p) / len(p)
+        vr = sum((x - mr) ** 2 for x in r) / max(len(r) - 1, 1)
+        vp = sum((x - mp) ** 2 for x in p) / max(len(p) - 1, 1)
+        se = math.sqrt(vr / len(r) + vp / len(p) + 1e-9)
+        return mr - mp, abs(mr - mp) / max(se, 0.3)
+
+    d_gf, z_gf = metric(1)
+    d_ga, z_ga = metric(2)
+    sig = ((abs(d_gf) >= d_thr and z_gf >= z_thr) or
+           (abs(d_ga) >= d_thr and z_ga >= z_thr))
+    gf = sum(x[1] for x in rec) / len(rec)
+    ga = sum(x[2] for x in rec) / len(rec)
+    return {
+        "team": team, "n": n, "prevN": len(prev),
+        "gfDelta": round(d_gf, 2), "gaDelta": round(d_ga, 2),
+        "gfZ": round(z_gf, 2), "gaZ": round(z_ga, 2),
+        "recentGf": round(gf, 2), "prevGf": round(gf - d_gf, 2),
+        "recentGa": round(ga, 2), "prevGa": round(ga - d_ga, 2),
+        "sig": bool(sig),
+    }
+
+
 def tune_request(req):
     """网页端自动调参：时间序列交叉验证挑半衰期和岭正则。"""
     ds = (manual_dataset(req) if req.get("dataFile") == MANUAL_KEY
@@ -1162,21 +1374,25 @@ def analyze(req):
     la = max(0.05, min(la, 8.0))
 
     # ---- 联赛积分榜：两队在各自联赛里的位置（按真实比分统计，仅同联赛内部比赛）----
+    # 口径用「最近一个赛季」：葡超两个赛季混在一个库里，全量累计会把上季已降级的队
+    # 混进当前积分榜（降级区判断依赖它）；积分榜页 /api/standings 仍用全量累计口径
     standings = {"home": None, "away": None}
     try:
-        st = build_standings(ds["matches"], linfo.get("teams") or {}, load_cup_keys())
-        st_by_lg = {t["league"]: t for t in st["tables"]}
+        season_cache = {}
         for side, lg, team in (("home", home_league, home),
                                ("away", away_league, away)):
-            tb = st_by_lg.get(lg) if lg else None
-            if not tb:
+            if not lg or not team:
                 continue
-            row = next((r for r in tb["teams"] if r["team"] == team), None)
+            if lg not in season_cache:
+                season_cache[lg] = current_season_rows(
+                    ds["matches"], linfo.get("teams") or {}, load_cup_keys(), lg)
+            rows = season_cache[lg]
+            row = next((r for r in rows if r["team"] == team), None)
             if row:
                 cur = {k: row[k] for k in ("played", "w", "d", "l", "gf", "ga",
-                                           "gd", "pts", "ppg", "form")}
+                                           "gd", "pts", "ppg")}
                 cur.update({"team": team, "league": lg, "rank": row["rank"],
-                            "total": len(tb["teams"])})
+                            "total": len(rows)})
                 standings[side] = cur
     except Exception:
         pass
@@ -1529,7 +1745,7 @@ def analyze(req):
     }
 
     # ---- 相似队名提醒：只提示，绝不自动改数据 ----
-    name_hints = similar_team_pairs(teams, model["games"])
+    name_hints = name_hints_for(model)
 
     # ---- 两队历史交锋（按当前主客视角统计）----
     pairs = [m for m in ds["matches"]
@@ -1560,6 +1776,43 @@ def analyze(req):
         "avgAway": (ga_sum / len(pairs)) if pairs else 0.0,
         "recent": h2h_recent,
     }
+
+    # ---- 特殊场景（动机差异）：杯赛 / 降级区（只提示 + 建议预设，实证不显著不进模型）----
+    # 杯赛：对阵表带入的赛事名像杯赛（含「杯」/「欧」等且不是联赛名），或跨联赛对阵，
+    # 或两队数据里最近一次交手来自杯赛；降级：两队任一在所在联赛当前赛季积分榜降级区。
+    match_league = str(req.get("matchLeague") or "").strip()[:20]
+    scenario = {"league": match_league, "isCupName": False, "crossLeague": False,
+                "lastCup": False, "relegation": {"home": None, "away": None}}
+    try:
+        if match_league:
+            lg_names = (set(load_league_cfg().get("leagues") or {})
+                        | set(DEFAULT_LEAGUE_STRENGTH) | set(LEAGUE_GUESS.values()))
+            if match_league not in lg_names and CUP_NAME_RE.search(match_league):
+                scenario["isCupName"] = True
+        scenario["crossLeague"] = bool((home_league or away_league)
+                                       and home_league != away_league)
+        ck = load_cup_keys()
+        if pairs:
+            m0 = pairs[0]
+            scenario["lastCup"] = (m0["date"].isoformat(), m0["home"], m0["away"],
+                                   m0["hg"], m0["ag"]) in ck
+        try:
+            tmap = linfo.get("teams") or {}
+            rel_cache = {}
+            for side, lg, team in (("home", home_league, home),
+                                   ("away", away_league, away)):
+                if not lg or not team:
+                    continue
+                if lg not in rel_cache:
+                    rel_cache[lg] = current_season_rows(ds["matches"], tmap, ck, lg)
+                rel = relegation_info(rel_cache[lg], team)
+                if rel:
+                    rel["league"] = lg
+                    scenario["relegation"][side] = rel
+        except Exception:
+            pass
+    except Exception:
+        pass
 
     # ---- 推理可信度：样本量、两队场次、数据时效的综合评估 ----
     g_h = model["games"].get(home, 0)
@@ -1640,12 +1893,17 @@ def analyze(req):
             "leagueDynamic": linfo["dynamic"],
             "leagueGames": linfo["games"],
             "leagueAutoFilled": linfo["autoFilled"],
+            "unknownSide": linfo.get("unknownSide"),
+            "unknownStrength": finite(linfo.get("unknownStrength")),
         },
         "teams": teams,
         "h2h": h2h,
         "recentForm": {"home": recent_form(ds["matches"], home),
                        "away": recent_form(ds["matches"], away)},
+        "formShift": {"home": form_shift(ds["matches"], home),
+                      "away": form_shift(ds["matches"], away)},
         "standings": standings,
+        "scenario": scenario,
         "schedule": schedule,
         "lambdas": {"home": lh, "away": la, "total": lh + la, "diff": lh - la},
         "drawBoost": draw_boost,
@@ -1741,9 +1999,20 @@ def run_backtest(req):
             return pts / (cnt * 3) if cnt else 0.5
         return rate(home_team) - rate(away_team)
 
-    for k, m in enumerate(ms):
-        if m["date"] < start_date or k < min_train or len(records) >= max_tests:
-            continue
+    # 候选场次按时间均匀抽样：此前先到先得会让默认 50 场挤在留出期开头
+    # 两三天内（2580 场时只覆盖 2026-11-05~11-07），与整个留出期严重错位。
+    cand = [k for k, m in enumerate(ms)
+            if m["date"] >= start_date and k >= min_train]
+    if not cand:
+        raise ValueError("回测样本不足，请把起始日期提前或提供更多数据")
+    if len(cand) > max_tests:
+        if max_tests <= 1:
+            cand = [cand[-1]]
+        else:
+            step = (len(cand) - 1) / float(max_tests - 1)
+            cand = sorted({cand[int(round(i * step))] for i in range(max_tests)})
+    for k in cand:
+        m = ms[k]
         try:
             model = fm.fit_model(ms[:k], half_life, ridge, max_iter=120, tol=1e-6,
                                  ref_date=m["date"] - timedelta(days=1))
@@ -1938,8 +2207,8 @@ def train_experts(req):
     for lg in set(league_of.values()):
         league_str.setdefault(lg, DEFAULT_LEAGUE_STRENGTH.get(lg, 0.8))
     lg_m = os.path.getmtime(LEAGUE_FILE) if os.path.isfile(LEAGUE_FILE) else 0
-    # v3：样本行带上了 AI 特征（lh/la/ratio/boost/formd），旧缓存自动失效
-    key = "%s|%s|%s|%s|%s|v3" % (ds["path"], ds["mtime"],
+    # v4：未分配联赛按虚拟强度折算，跨联赛样本概率口径变化，旧缓存自动失效
+    key = "%s|%s|%s|%s|%s|v4" % (ds["path"], ds["mtime"],
                                    round(half_life, 3), round(ridge, 5), lg_m)
     rep = mexp.train(ds["matches"], half_life, ridge, key, league_of, league_str)
     # AI 融合层：复用同一份时间前向样本（刚写入缓存，直接命中），训练小神经网络
@@ -2218,7 +2487,7 @@ def team_detail(req):
             {"team": (p["b"] if p["a"] == team else p["a"]),
              "games": (p["bGames"] if p["a"] == team else p["aGames"]),
              "reason": p["reason"]}
-            for p in similar_team_pairs(list(model["attack"]), model["games"])
+            for p in name_hints_for(model)
             if team in (p["a"], p["b"])
         ],
     }

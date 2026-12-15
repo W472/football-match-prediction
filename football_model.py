@@ -353,7 +353,7 @@ def _tau(x, y, lh, la, rho):
 
 def fit_model(matches, half_life_days=120.0, ridge=0.16,
               max_iter=400, tol=1e-8, ref_date=None, verbose=False, split_min=12.0,
-              form_half_life=0.0, form_ridge=0.5):
+              form_half_life=0.0, form_ridge=0.5, weight_of=None):
     """用历史比分拟合球队攻防参数（加权 MAP，坐标牛顿 + 信赖域）。
 
     - ridge 是真正的岭惩罚：参数偏离 0（= 联赛平均）时会被拉回，
@@ -364,6 +364,8 @@ def fit_model(matches, half_life_days=120.0, ridge=0.16,
       之上再估一组短半衰期（如 21 天）的攻防偏移，用 form_ridge 强收缩
       压住噪声。状态项只捕捉「球队自己最近 vs 平时」的偏差，联赛整体的
       近期趋势由中心化归入 mu。
+    - weight_of 可选：callable(match) → 额外权重乘数（默认 1），叠在时间衰减
+      之上，用于「大换血 / 断点前降权」等实验。
     """
     if len(matches) < 10:
         raise ValueError(f"只有 {len(matches)} 场，样本太少（至少 10 场，建议 50 场以上）。"
@@ -381,6 +383,8 @@ def fit_model(matches, half_life_days=120.0, ridge=0.16,
 
     hl = max(float(half_life_days), 1e-6)
     w = [0.5 ** (max((ref - m["date"]).days, 0) / hl) for m in ms]
+    if weight_of is not None:
+        w = [x * max(float(weight_of(m)), 0.0) for x, m in zip(w, ms)]
     W = sum(w)
 
     home_idx = {t: [] for t in teams}
@@ -1005,15 +1009,26 @@ def report_prediction(model, home, away, neutral=False, home_adj=1.0, away_adj=1
     print_table(["结果", "概率", "公平赔率"], rows, ["<", ">", ">"])
     if odds_1x2:
         o = list(odds_1x2)
+        inv = [1.0 / oo for oo in o] if all(oo > 0 for oo in o) else None
+        inv_sum = sum(inv) if inv else 0.0
+        payout = (1.0 / inv_sum) if inv_sum > 0 else None
         print()
         rows = []
-        for name, p, oo in (("主胜", p_h, o[0]), ("平局", p_d, o[1]), ("客胜", p_a, o[2])):
+        triples = (("主胜", p_h, o[0]), ("平局", p_d, o[1]), ("客胜", p_a, o[2]))
+        for i, (name, p, oo) in enumerate(triples):
             ev = p * oo - 1.0
-            f = max(0.0, ev / (oo - 1.0))
-            rows.append([name, odds(oo), f"{ev * 100:+.2f}%", f"{f * 100:.1f}%"])
-        print_table(["结果", "市场赔率", "期望收益(每1元)", "近似凯利"], rows,
-                    ["<", ">", ">", ">"])
-        print("  注：期望收益 > 0 才具备价值；凯利建议单注不超过 1/4 凯利。")
+            f = max(0.0, ev / (oo - 1.0)) if oo > 1 else 0.0
+            mkt_p = (inv[i] / inv_sum) if inv is not None else None
+            rows.append([name, odds(oo),
+                         f"{mkt_p * 100:.1f}%" if mkt_p is not None else "—",
+                         f"{ev * 100:+.2f}%", f"{f * 100:.1f}%"])
+        print_table(["结果", "市场赔率", "市场去水概率", "期望收益(每1元)", "近似凯利"], rows,
+                    ["<", ">", ">", ">", ">"])
+        if payout is not None:
+            print(f"  市场返还率 {payout * 100:.1f}%（抽水 {(1 - payout) * 100:.1f}%）；"
+                  f"去水概率 = (1/赔率) ÷ Σ(1/赔率)，即按比例扣掉抽水后的市场真实概率。")
+        print("  注：期望收益直接用官方赔率算（p × 赔率 − 1），已包含抽水，> 0 才有价值"
+              "（官方赔率高于公平赔率）；凯利建议单注不超过 1/4 凯利。")
     print()
 
     # ---- 竞彩让球胜平负（整数让球）----
@@ -1174,18 +1189,37 @@ def _bucket_table(pairs):
                 ["<", ">", ">", ">"])
 
 
+# 未分配联赛球队的虚拟强度（以英超 = 1.00 为基准）。
+# 未分配球队多来自杯赛/欧战资格赛里的低级别、地区或业余队，此前对它们
+# 不做联赛折算（等价于按已知联赛的平均强度对待），系统性高估了它们。
+# 时间前向验证：已分配 vs 未分配球队的泊松极大似然强度比约 1.40~1.60；
+# 静态扫描虚拟强度 0.6~0.65 让 1290 场留出样本的 1X2 对数损失从 1.0037
+# 降到 0.9878（约 -1.6%），「一队已知一队未知」子集改善最大（见 README）。
+# 两队都未分配时强度相同、自动抵消；同联赛对阵不受影响。
+UNKNOWN_LEAGUE_STRENGTH = 0.65
+
+
 def league_ratio_static(league_map, league_strength, home, away):
     """跨联赛对阵的强度比（与网页实盘同口径）；不需要折算时返回 1.0。
 
-    只在两队联赛归属已知且不同、且两边都有强度值时按 sh/sa 折算，
-    结果限幅在 [0.35, 2.8]，与 web_server.dynamic_league 保持一致。
+    同联赛（含两队都未分配）抵消返回 1.0；一队未分配时按虚拟强度
+    UNKNOWN_LEAGUE_STRENGTH 参与 sh/sa 折算，已知一方的联赛在强度表里
+    缺失时仍按旧行为返回 1.0。结果限幅在 [0.35, 2.8]，与
+    web_server.dynamic_league 保持一致。
     """
     if not league_map or not league_strength:
         return 1.0
     hl, al = league_map.get(home), league_map.get(away)
-    if not hl or not al or hl == al:
+    if hl == al:
         return 1.0
-    sh, sa = league_strength.get(hl), league_strength.get(al)
+    if hl:
+        sh = league_strength.get(hl)
+    else:
+        sh = UNKNOWN_LEAGUE_STRENGTH
+    if al:
+        sa = league_strength.get(al)
+    else:
+        sa = UNKNOWN_LEAGUE_STRENGTH
     if not (sh and sa and sh > 0 and sa > 0):
         return 1.0
     return max(0.35, min(2.8, sh / sa))
@@ -1207,10 +1241,18 @@ def backtest(matches, start_date=None, half_life_days=120.0, ridge=0.16,
     rec1, rec2 = [], []
     hits1 = hits2 = n_test = 0
     hits_s1 = hits_s3 = hits_btts = hits_hcap = base_s11 = 0
-    tested = 0
-    for k, m in enumerate(ms):
-        if m["date"] < start_date or k < min_train or tested >= max_tests:
-            continue
+    # 候选场次按时间均匀抽样：只顺序取最早的 max_tests 场会让测试集挤在
+    # 起始日期后两三天，覆盖不到整个留出期（网页回测同口径）。
+    cand = [k for k, m in enumerate(ms)
+            if m["date"] >= start_date and k >= min_train]
+    if len(cand) > max_tests:
+        if max_tests <= 1:
+            cand = [cand[-1]]
+        else:
+            step = (len(cand) - 1) / float(max_tests - 1)
+            cand = sorted({cand[int(round(i * step))] for i in range(max_tests)})
+    for k in cand:
+        m = ms[k]
         train = ms[:k]
         try:
             model = fit_model(train, half_life_days, ridge, max_iter=150, tol=1e-6,
@@ -1265,9 +1307,8 @@ def backtest(matches, start_date=None, half_life_days=120.0, ridge=0.16,
         hits_hcap += 1 if hc_pick == hc_actual else 0
 
         n_test += 1
-        tested += 1
-        if verbose and tested % 25 == 0:
-            print(f"  ...已回测 {tested} 场")
+        if verbose and n_test % 25 == 0:
+            print(f"  ...已回测 {n_test} 场")
 
     if n_test == 0:
         print("回测样本不足，请把 --start 提前或提供更多数据")

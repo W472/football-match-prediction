@@ -6,6 +6,8 @@
 从 FotMob（fotmob.com，英文名）抓取赛前情报：
   - 预计首发（lineupType=predicted）/ 官方首发（standard）
   - 伤停/停赛名单（unavailability.type / expectedReturn / seasonRating）
+  - 球场 / 裁判 / 上座（matchFacts.infoBox，随阵容页一起缓存）
+  - 比赛状态 / 红牌 / 点球等比赛内事件（matchFacts.events，仅提示：赛前模型不包含）
   - 球员赛季评分 → 位置分组 → 对位评分
   - 折算成「赛前修正」建议系数（att/def），由前端确认后应用
 
@@ -507,21 +509,131 @@ def find_match(home_en, away_en, home_team=None, away_team=None):
     }
 
 
-def fetch_lineup(match_id):
-    """抓比赛页 → 内嵌 lineup（预计首发 / 伤停名单），缓存 10 分钟。"""
-    key = "lu:" + str(match_id)
+def _info_box_from(content):
+    """从比赛页 content.matchFacts.infoBox 提取球场 / 裁判信息（没有返回 None）。"""
+    ib = ((content.get("matchFacts") or {}).get("infoBox") or {})
+    st = ib.get("Stadium") or {}
+    rf = ib.get("Referee") or {}
+    out = {
+        "stadium": st.get("name") or "", "city": st.get("city") or "",
+        "country": st.get("country") or "", "capacity": st.get("capacity"),
+        "surface": st.get("surface") or "",
+        "referee": str(rf.get("text") or "").strip(),
+        "attendance": ib.get("Attendance"),
+    }
+    return out if (out["stadium"] or out["referee"]) else None
+
+
+def _match_events_from(pp):
+    """从比赛页提取比赛状态与红牌 / 点球事件（赛前模型不包含，仅作提示）。
+
+    FotMob 的 matchFacts.events.events 里：红牌 = type "Card" + card "Red" /
+    "YellowRed"；点球进球 = type "Goal" + goalDescription "Penalty"；
+    射失点球 = type "MissedPenalty"。点球大战（PenaltyShootout）不在这里处理。
+    """
+    gen = pp.get("general") or {}
+    content = pp.get("content") or {}
+    raw = (((content.get("matchFacts") or {}).get("events") or {})
+           .get("events") or [])
+    events = []
+    for e in raw:
+        typ = str(e.get("type") or "")
+        card = str(e.get("card") or "")
+        gd = str(e.get("goalDescription") or "")
+        side = "home" if e.get("isHome") is True else ("away" if e.get("isHome") is False else "")
+        name = str(e.get("nameStr") or (e.get("player") or {}).get("name") or "").strip()
+        minute = e.get("time")
+        if typ == "Card" and "red" in card.lower():
+            label = "两黄变一红" if "yellow" in card.lower() else "红牌"
+            events.append({"time": minute, "kind": "red", "label": label,
+                           "side": side, "player": name})
+        elif typ == "Goal" and "penalty" in gd.lower():
+            events.append({"time": minute, "kind": "pen", "label": "点球进球",
+                           "side": side, "player": name})
+        elif typ == "MissedPenalty":
+            events.append({"time": minute, "kind": "pen_miss", "label": "点球未进",
+                           "side": side, "player": name})
+    events.sort(key=lambda x: (x["time"] if isinstance(x["time"], (int, float)) else 999))
+
+    def cnt(kind, side=None):
+        return sum(1 for x in events if x["kind"] == kind and (side is None or x["side"] == side))
+
+    started = bool(gen.get("started"))
+    finished = bool(gen.get("finished"))
+    return {
+        "started": started, "finished": finished,
+        "live": started and not finished,
+        "events": events,
+        "counts": {
+            "redHome": cnt("red", "home"), "redAway": cnt("red", "away"),
+            "penHome": cnt("pen", "home"), "penAway": cnt("pen", "away"),
+            "penMissHome": cnt("pen_miss", "home"),
+            "penMissAway": cnt("pen_miss", "away"),
+        },
+    }
+
+
+def _venue_for(match_id):
+    """球场/裁判信息（随阵容页一起缓存，只读不单独发请求；没有返回 None）。"""
+    key = "ib:" + str(match_id)
     cached = _cache_get(key)
-    if cached:
+    if cached is not None:
         return cached
-    hit = _disk_get(key, DISK_TTL_LU)
-    if hit:                      # 重启服务/内存缓存失效时，先吃盘上缓存
+    hit = _disk_get(key, 7 * 24 * 3600)
+    if hit:
         _cache_put(key, hit[1])
         return hit[1]
+    return None
+
+
+def _events_for(match_id):
+    """比赛状态与红牌 / 点球事件（随比赛页抓取一起缓存；没有返回 None）。"""
+    key = "ev:" + str(match_id)
+    cached = _cache_get(key)
+    if cached is not None:
+        return cached
+    hit = _disk_get(key, 7 * 24 * 3600)
+    if hit:
+        _cache_put(key, hit[1])
+        return hit[1]
+    return None
+
+
+def fetch_lineup(match_id, force=False):
+    """抓比赛页 → 内嵌 lineup（预计首发 / 伤停名单），缓存 10 分钟。
+
+    force=True 跳过内存/磁盘缓存强制重抓：官方首发公布后点「重新获取」
+    必须能拿到最新阵容，否则会被 2 小时的盘上缓存挡住。
+    抓页面的同时把 infoBox 里的球场/裁判信息、比赛状态与红牌 / 点球
+    事件一并缓存（不影响阵容解析）。
+    """
+    key = "lu:" + str(match_id)
+    if not force:
+        cached = _cache_get(key)
+        if cached:
+            return cached
+        if _cache_get("nl:" + str(match_id)):   # 刚抓过且无阵容，别重复抓同一页
+            raise ValueError("这场还没有可用阵容（FotMob 未发布预计首发），"
+                             "一般开赛前几小时才更新")
+        hit = _disk_get(key, DISK_TTL_LU)
+        if hit:                      # 重启服务/内存缓存失效时，先吃盘上缓存
+            _cache_put(key, hit[1])
+            return hit[1]
     url = "https://www.fotmob.com/match/%s" % str(match_id)
     d = _next_data(url)
     pp = (d.get("props") or {}).get("pageProps") or {}
-    lu = ((pp.get("content") or {}).get("lineup") or {})
+    content = pp.get("content") or {}
+    lu = content.get("lineup") or {}
+    # 球场/裁判先于阵容检查缓存：首发还没发布（走 squad 兜底）时场地信息也拿得到
+    ib = _info_box_from(content)
+    if ib:
+        _cache_put("ib:" + str(match_id), ib)
+        _disk_put("ib:" + str(match_id), ib)
+    ev = _match_events_from(pp)
+    _cache_put("ev:" + str(match_id), ev)
+    _disk_put("ev:" + str(match_id), ev)
     if not (lu.get("homeTeam") or {}).get("starters"):
+        _cache_put("nl:" + str(match_id), True)
         raise ValueError("这场还没有可用阵容（FotMob 未发布预计首发），"
                          "一般开赛前几小时才更新")
     _cache_put(key, lu)
@@ -716,8 +828,8 @@ def _advice(home, away):
     }
 
 
-def _intel_build(home_cn, away_cn):
-    """抓取并组装一份完整情报（无缓存逻辑）。"""
+def _intel_build(home_cn, away_cn, refresh=False):
+    """抓取并组装一份完整情报（无缓存逻辑）；refresh=True 强制重抓阵容页。"""
     home_en, auto_h = resolve_team(home_cn)
     away_en, auto_a = resolve_team(away_cn)
     # 映射里固定了 FotMob id 的队直接短路搜索（同名队歧义时也靠它）
@@ -742,9 +854,13 @@ def _intel_build(home_cn, away_cn):
         fh.result()
         fa.result()
     match = find_match(home_en, away_en, ht, at)
+    # 开赛前后 4 小时内强制刷新比赛页：拿最新阵容，也拿红牌 / 点球事件
+    now = _now_utc()
+    ts = _match_ts(match.get("date") or "")
+    live_window = bool(ts) and (ts - 15 * 60 <= now <= ts + 4 * 3600)
     fallback = None
     try:
-        lu = fetch_lineup(match["id"])
+        lu = fetch_lineup(match["id"], force=refresh or live_window)
         home_block = _block_for(lu, home_en)
         away_block = _block_for(lu, away_en)
         if not home_block or not away_block:
@@ -775,6 +891,8 @@ def _intel_build(home_cn, away_cn):
             "lineupType": lineup_type, "fallback": fallback,
         },
         "home": hp, "away": ap,
+        "venue": _venue_for(match["id"]),
+        "events": _events_for(match["id"]),
         "mapped": {
             "home": {"cn": home_cn, "en": home_en, "auto": auto_h},
             "away": {"cn": away_cn, "en": away_en, "auto": auto_a},
@@ -785,7 +903,8 @@ def _intel_build(home_cn, away_cn):
 def intel(home_cn, away_cn, refresh=False):
     """主入口：赛前情报 + 对位评分 + 建议系数。
 
-    内存缓存 5 分钟；refresh=True 强制绕过缓存重抓。实时抓取失败时
+    内存缓存 5 分钟；refresh=True 强制绕过缓存重抓（含阵容页 2 小时盘上
+    缓存，确保「重新获取」能拿到最新发布的官方首发）。实时抓取失败时
     回退 数据/情报缓存 里的最近整份结果，并在 cache.stale 标注。
     """
     home_cn = str(home_cn or "").strip()
@@ -798,7 +917,7 @@ def intel(home_cn, away_cn, refresh=False):
         if cached:
             return cached
     try:
-        data = _intel_build(home_cn, away_cn)
+        data = _intel_build(home_cn, away_cn, refresh)
     except Exception:
         hit = _disk_get(key, STALE_MAX)
         if not hit:
