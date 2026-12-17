@@ -23,6 +23,7 @@
   const MANUAL_KEY = '_manual_';
   const LS_MATCHES = 'football.manualMatches.v1';
   const LS_MATCHES_BAK = 'football.manualMatches.bak';   // 清空前留的底，误清可恢复
+  const AI_LS_KEY = 'footdad.ai.history.v1';            // AI 助手对话历史（仅存浏览器本地）
 
   // 赛前修正预设：勾选后乘到对应系数上（缺阵越多折扣越大）
   // 动机类预设（保级生死战 / 杯赛两回合）按实证方向给温和幅度：双回合首回合均进球
@@ -103,6 +104,16 @@
     playersLeague: '',      // 球员榜选中的联赛
     playersStat: 'goals',   // 球员榜选中的榜单
     plPoll: null,           // 球员数据抓取中的轮询定时器
+    ai: {                   // AI 助手：大模型 + Agent 工具循环
+      messages: loadAiHistory(),
+      busy: false,
+      config: null,
+      configOpen: false,
+      formLoaded: false,
+      live: null,           // 正在进行的这一轮：{phase, step, maxSteps, trace}
+      abort: null,
+      traceOpen: Object.create(null),
+    },
   };
 
   // ---------------------------------------------------------------- 队徽
@@ -934,6 +945,7 @@
     if (tab === 'data') renderData(false);
     if (tab === 'home') { renderHome(); loadHome(); }
     if (tab === 'players') { renderPlayers(); loadPlayers(); }
+    if (tab === 'ai') renderAi();
     if (tab === 'backtest' && !$('#btRun')) renderBacktestShell();
     if (tab === 'compare') renderCompare();
     if (tab === 'standings') renderStandings();
@@ -988,7 +1000,7 @@
         factorsBlock(d), 'span-12') +
       card('市场专家', '每个玩法一个独立模型 · 逐市场验证决定启用或回退矩阵', expertsBlock(d), 'span-12') +
       card('近期状态', '最近 5 场 · 可一键折算进赛前修正', recentFormBlock(d), 'span-12') +
-      card('赛前情报', 'FotMob · 预计首发 / 伤停 / 对位评分', intelBlock(d), 'span-12') +
+      card('赛前情报', 'ESPN · 预计首发 / 伤停 / 对位评分', intelBlock(d), 'span-12') +
       card('历史交锋', '按当前对阵的主客视角统计', h2hBlock(d), 'span-12') +
     '</div>';
     restoreOdds();
@@ -1169,8 +1181,9 @@
   }
 
   const HERO_FOOT_HTML =
+    '<button class="log-btn ai-hero-btn" data-act="ai-explain" type="button">AI 解读本场</button>' +
     '<button class="log-btn" data-act="log" type="button">＋ 记下赛果</button>' +
-    '<span class="log-note">踢完了？把实际比分记入数据源，模型会自动重新拟合</span>';
+    '<span class="log-note">AI 解读会调用本地模型工具；踢完了把实际比分记入数据源，模型会自动重新拟合</span>';
 
   // ---------------------------------------------------------------- 记下赛果
   function todayIso() {
@@ -1391,8 +1404,8 @@
   }
 
   // ---------------------------------------------------------------- 赛前情报
-  // 从 FotMob 抓预计首发与伤停（后端 intel.py），折算成赛前修正建议。
-  // 显式动作触发：点按钮才发请求（首次可能 10~60 秒），不影响主分析速度。
+  // 从 ESPN 公共数据接口抓常规首发与伤停（后端 intel.py），折算成赛前修正建议。
+  // 显式动作触发：点按钮才发请求（首次可能 2~30 秒），不影响主分析速度。
   function intelKey() {
     return (state.params.home || '') + '|' + (state.params.away || '');
   }
@@ -1403,7 +1416,7 @@
     squad: '常规首发 · 估算',
   };
 
-  // 伤停类型中文化（FotMob unavailability.type 原值 → 中文）
+  // 伤停类型中文化（后端伤停类型原值 → 中文）
   const INTEL_ABSENT_TYPE = {
     injury: '伤病', suspension: '停赛', doubtful: '存疑', illness: '生病',
     knock: '轻伤', fatigue: '疲劳', international: '国家队',
@@ -1468,23 +1481,23 @@
     const fresh = it && it.key === intelKey();
     if (!state.params.home || !state.params.away || !fresh) {
       return '<div class="intel-empty">' +
-        '<div class="intel-intro">分析完成后会自动从 FotMob 抓取两队的预计首发与伤停名单，按「锋线 / 中场 / 防线 / 门将」' +
+        '<div class="intel-intro">分析完成后会自动从 ESPN 抓取两队的常规首发与伤停名单，按「锋线 / 中场 / 防线 / 门将」' +
         '评分算出对位差，再折算成赛前修正系数。抓取失败不影响主分析。</div>' +
         '<div class="intel-act">' +
           '<button class="rf-btn" data-act="intel-load" type="button">获取赛前情报</button>' +
-          '<span class="card-note">首次约 10~60 秒（FotMob 页面较大），5 分钟内重复查看直接读缓存</span>' +
+          '<span class="card-note">首次约 2~30 秒（ESPN 公开数据接口），5 分钟内重复查看直接读缓存</span>' +
         '</div></div>';
     }
     if (it.phase === 'loading') {
-      return '<div class="intel-empty"><div class="intel-loading"><i></i>正在抓取 FotMob 数据…' +
+      return '<div class="intel-empty"><div class="intel-loading"><i></i>正在抓取 ESPN 数据…' +
         '<span class="intel-wait" id="intel-wait">0 秒</span>' +
-        '<span class="card-note">一般 10~60 秒；超时或限流会自动重试并回退最近缓存，请耐心等待</span></div></div>';
+        '<span class="card-note">一般 2~30 秒；超时或限流会自动重试并回退最近缓存，请耐心等待</span></div></div>';
     }
     if (it.phase === 'error') {
       const noMap = /队名对照里没有「([^」]+)」/.exec(it.error || '');
       const mapRow = noMap
         ? '<div class="intel-map-row">' +
-            '<span class="intel-map-label">绑定 ' + esc(noMap[1]) + ' 的 FotMob 英文名</span>' +
+            '<span class="intel-map-label">绑定 ' + esc(noMap[1]) + ' 的英文名</span>' +
             '<input class="intel-map-cn" type="hidden" value="' + esc(noMap[1]) + '">' +
             '<input class="intel-map-en" placeholder="例如 Manchester City" spellcheck="false">' +
             '<button class="rf-btn" data-act="intel-map-save" type="button">绑定并重试</button>' +
@@ -1497,7 +1510,7 @@
     return intelResult(it.data);
   }
 
-  // 比赛内事件（红牌 / 点球）：赛前模型不包含；FotMob 抓到比赛状态与事件时只展示提示
+  // 比赛内事件（红牌 / 点球）：赛前模型不包含；抓到比赛状态与事件时只展示提示
   function intelEventsHtml(ev, hn, an) {
     if (!ev || (!ev.started && !(ev.events || []).length)) return '';
     const list = ev.events || [];
@@ -1521,7 +1534,7 @@
         (redN ? '<span class="pill red">红牌 ' + redN + ' 张</span>' : '') +
         (penN ? '<span class="pill gold">点球 ' + penN + ' 次</span>' : '') +
         (missN ? '<span class="pill gold">点球未进 ' + missN + ' 次</span>' : '') +
-        (!list.length ? '<span class="card-note">FotMob 暂未记录红牌或点球</span>' : '') +
+        (!list.length ? '<span class="card-note">ESPN 暂未记录红牌或点球</span>' : '') +
       '</div>' +
       (items ? '<ul class="intel-events-list">' + items + '</ul>' : '') +
       '<div class="intel-events-note">' + warn + '</div>' +
@@ -1539,7 +1552,7 @@
     const cache = x.cache || {};
     const gotTxt = String(cache.cachedAt || '').slice(11, 16);
     const staleBar = cache.stale
-      ? '<div class="intel-stale"><span>实时抓取失败（超时或 FotMob 限流），以下是 ' +
+      ? '<div class="intel-stale"><span>实时抓取失败（超时或数据源限流），以下是 ' +
           esc(String(cache.cachedAt || '较早')).slice(0, 16) + ' 的缓存结果，仅供参考。</span>' +
           '<button class="rf-btn ghost" data-act="intel-load" data-force="1" type="button">重新获取</button></div>'
       : '';
@@ -1549,7 +1562,7 @@
       (mode ? '<span class="pill ' + (m.lineupType === 'squad' ? 'gold' : 'green') + '">' + esc(mode) + '</span>' : '') +
       (gotTxt && !cache.stale ? '<span class="pill">获取于 ' + esc(gotTxt) + '</span>' : '') +
       (cache.stale ? '' : '<button class="intel-refetch" data-act="intel-load" data-force="1" type="button" ' +
-        'title="强制重抓比赛页最新阵容（官方首发公布后用这里更新）">重新获取</button>') +
+        'title="强制重抓最新阵容（官方首发公布后用这里更新）">重新获取</button>') +
       (m.lineupType === 'squad'
         ? '<span class="card-note">本场预计首发尚未发布（一般赛前 1~2 天更新），以下为两队当前常规首发与伤停画像</span>'
         : '') +
@@ -1617,8 +1630,15 @@
         '<span class="card-note">对位差是「锋线+中场均分 ≈ 对方防线均分」的评分差，含伤停扣减；点应用后可在左侧微调</span>' +
       '</div></div>';
 
-    const basisNote = (hp.basis === 'value' || ap.basis === 'value')
-      ? '<p class="fx-note">部分球员没有赛季评分，已用身价折算估算分（幅度已打折）。</p>' : '';
+    const basisParts = [];
+    if (hp.basis === 'stats' || ap.basis === 'stats') {
+      basisParts.push('ESPN 没有球员赛季评分，评分按本赛季出场 / 进球 / 助攻 / 扑救等数据估算（幅度已打折）');
+    }
+    if (hp.basis === 'value' || ap.basis === 'value') {
+      basisParts.push('部分球员数据不足，已用基准分兜底估算（幅度已打折）');
+    }
+    const basisNote = basisParts.length
+      ? '<p class="fx-note">' + basisParts.join('；') + '。</p>' : '';
     return staleBar + head + venueLine + eventsLine + changeLine + table +
       '<div class="intel-absent">' + absent(hp, hn) + absent(ap, an) + '</div>' +
       adjLine + basisNote;
@@ -1689,7 +1709,7 @@
     if (!row) return;
     const cn = row.querySelector('.intel-map-cn').value.trim();
     const en = row.querySelector('.intel-map-en').value.trim();
-    if (!en) { toast('先填 FotMob 英文名', true); return; }
+    if (!en) { toast('先填英文名', true); return; }
     btn.disabled = true;
     try {
       const r = await api('/api/teammap', { cn: cn, en: en });
@@ -4780,6 +4800,780 @@
     }
   }
 
+  // ---------------------------------------------------------------- AI 助手（大模型 + Agent）
+  // 后端：llm_agent.py（OpenAI 兼容客户端 + 多步工具循环）+ agent_tools.py（10 个本地工具）。
+  // 前端：流式读取 NDJSON 事件（llm_start / tool_start / tool_end / final / error），实时展示工具轨迹。
+  const AI_TOOL_LABELS = {
+    analyze_match: '比赛建模分析',
+    get_team: '球队档案',
+    compare_teams: '球队对比',
+    get_match_intel: '赛前情报',
+    search_teams: '搜索球队',
+    list_fixtures: '对阵表',
+    get_standings: '联赛积分榜',
+    get_player_stats: '球员榜',
+    get_leagues: '联赛配置',
+    get_data_overview: '数据概览',
+  };
+
+  function aiToolLabel(name) {
+    return AI_TOOL_LABELS[name] || name || '工具';
+  }
+
+  function loadAiHistory() {
+    try {
+      const raw = localStorage.getItem(AI_LS_KEY);
+      const arr = raw ? JSON.parse(raw) : [];
+      if (!Array.isArray(arr)) return [];
+      return arr.filter((m) => m && (m.role === 'user' || m.role === 'assistant') &&
+        (m.content || m.error))
+        .slice(-30)
+        .map((m) => ({
+          role: m.role,
+          content: String(m.content || ''),
+          error: m.error ? String(m.error) : '',
+          trace: Array.isArray(m.trace) ? m.trace : [],
+          steps: m.steps,
+          usage: m.usage || null,
+          model: m.model || '',
+          truncated: !!m.truncated,
+        }));
+    } catch (e) { return []; }
+  }
+
+  function saveAiHistory() {
+    try {
+      const arr = state.ai.messages.slice(-30).map((m) => ({
+        role: m.role, content: m.content || '', error: m.error || '',
+        trace: Array.isArray(m.trace) ? m.trace : [],
+        steps: m.steps, usage: m.usage || null, model: m.model || '',
+        truncated: !!m.truncated,
+      }));
+      localStorage.setItem(AI_LS_KEY, JSON.stringify(arr));
+    } catch (e) { /* 忽略 */ }
+  }
+
+  function aiShellHtml() {
+    return '<div class="grid">' +
+      '<section class="card span-12 ai-card">' +
+        '<div class="card-head ai-head">' +
+          '<div class="card-title"><i></i>AI 足球分析助手 <span class="pill" id="aiModelPill">读取配置中…</span></div>' +
+          '<div class="ai-head-act">' +
+            '<button class="rf-btn ghost" type="button" data-act="ai-config-toggle" id="aiCfgBtn">模型配置</button>' +
+            '<button class="rf-btn ghost" type="button" data-act="ai-clear">清空对话</button>' +
+          '</div>' +
+        '</div>' +
+        '<div class="ai-cfg" id="aiCfg" hidden>' + aiConfigFormHtml() + '</div>' +
+        '<div class="ai-chat">' +
+          '<div class="ai-msgs" id="aiMsgs"></div>' +
+          '<div class="ai-quick" id="aiQuick"></div>' +
+          '<div class="ai-input-row">' +
+            '<textarea id="aiInput" class="ai-input" rows="1" spellcheck="false" ' +
+              'placeholder="问点什么，例如：曼城 vs 阿森纳这场怎么看？ / 帮我查英超积分榜和射手榜"></textarea>' +
+            '<button class="ai-send" id="aiSend" type="button" data-act="ai-send">发送</button>' +
+          '</div>' +
+          '<div class="ai-foot" id="aiFoot"></div>' +
+        '</div>' +
+      '</section>' +
+    '</div>';
+  }
+
+  function aiConfigFormHtml() {
+    return '<div class="ai-cfg-grid">' +
+      '<label class="ai-field"><span>服务预设</span>' +
+        '<select class="select" id="aiPreset"></select></label>' +
+      '<label class="ai-field"><span>模型名称</span>' +
+        '<input class="text-input" id="aiModel" spellcheck="false" autocomplete="off" placeholder="例如 deepseek-chat"></label>' +
+      '<label class="ai-field ai-field-wide"><span>API 地址（OpenAI 兼容）</span>' +
+        '<input class="text-input" id="aiBaseUrl" spellcheck="false" autocomplete="off" placeholder="https://api.deepseek.com/v1"></label>' +
+      '<label class="ai-field ai-field-wide"><span>API Key（只保存在本机，接口不返回明文）</span>' +
+        '<input class="text-input" id="aiApiKey" type="password" spellcheck="false" autocomplete="new-password" placeholder="粘贴你的 API Key"></label>' +
+      '<label class="ai-field"><span>温度 temperature</span>' +
+        '<input class="text-input" id="aiTemp" type="number" min="0" max="2" step="0.1" value="0.4"></label>' +
+      '<label class="ai-field"><span>最大输出 tokens</span>' +
+        '<input class="text-input" id="aiMaxTokens" type="number" min="64" max="8192" step="64" value="1800"></label>' +
+      '<label class="ai-field"><span>最多工具步数</span>' +
+        '<input class="text-input" id="aiSteps" type="number" min="1" max="12" step="1" value="6"></label>' +
+      '<label class="ai-field ai-field-wide"><span>自定义系统提示词（可选，留空使用内置足球分析助手规则）</span>' +
+        '<textarea class="text-input ai-prompt" id="aiPrompt" rows="3" spellcheck="false" placeholder="留空即使用默认提示词"></textarea></label>' +
+    '</div>' +
+    '<div class="ai-cfg-act">' +
+      '<button class="rf-btn" type="button" data-act="ai-save-config">保存配置</button>' +
+      '<button class="rf-btn ghost" type="button" data-act="ai-test">测试连接</button>' +
+      '<button class="rf-btn ghost" type="button" data-act="ai-clear-key">清除已存 Key</button>' +
+      '<span class="ai-cfg-status" id="aiCfgStatus"></span>' +
+    '</div>' +
+    '<p class="ai-cfg-note">支持 DeepSeek / 通义千问（DashScope 兼容模式）/ OpenAI / Kimi / 本地 Ollama（本机地址可免 Key）及任何 OpenAI 兼容的 /chat/completions 接口；' +
+      'Key 仅写入本机 <code>数据/大模型配置.json</code>。环境变量 <code>FOOTDAD_LLM_BASE_URL</code> / <code>FOOTDAD_LLM_API_KEY</code> / <code>FOOTDAD_LLM_MODEL</code> 优先级更高。</p>';
+  }
+
+  function renderAi() {
+    const host = $('#view-ai');
+    if (!host) return;
+    if (!$('#aiShell', host)) {
+      host.innerHTML = aiShellHtml();
+      const card = $('#view-ai .ai-card');
+      if (card) card.id = 'aiShell';
+    }
+    paintAiQuick();
+    paintAiMessages(true);
+    if (state.ai.config) {
+      paintAiConfig();
+      paintAiFoot();
+    } else {
+      loadAiConfig();
+    }
+    const inp = $('#aiInput');
+    if (inp && !state.ai.busy) autoGrowAiInput();
+  }
+
+  let aiConfigReq = null;
+  async function loadAiConfig() {
+    if (aiConfigReq) return aiConfigReq;
+    aiConfigReq = (async () => {
+      try {
+        state.ai.config = await api('/api/ai/config');
+      } catch (e) {
+        toast('读取大模型配置失败：' + e.message, true);
+      } finally {
+        aiConfigReq = null;
+      }
+      paintAiConfig();
+      paintAiFoot();
+      if ($('#aiMsgs')) paintAiMessages(false);
+      return state.ai.config;
+    })();
+    return aiConfigReq;
+  }
+
+  async function ensureAiConfig() {
+    if (!state.ai.config) await loadAiConfig();
+    return state.ai.config;
+  }
+
+  function updateAiKeyPlaceholder(cfg) {
+    const el = $('#aiApiKey');
+    if (!el || !cfg) return;
+    if (cfg.key_from_env) el.placeholder = '已由环境变量 FOOTDAD_LLM_API_KEY 提供（留空不改动）';
+    else if (cfg.has_key) el.placeholder = '已保存：' + (cfg.key_hint || '••••••••') + '（留空保持不变）';
+    else if (cfg.local_ok) el.placeholder = '本地地址可留空不填';
+    else el.placeholder = '粘贴你的 API Key';
+  }
+
+  function fillAiConfigForm(cfg) {
+    if (!cfg || !$('#aiPreset')) return;
+    const sel = $('#aiPreset');
+    sel.innerHTML = (cfg.presets || []).map((p) =>
+      '<option value="' + esc(p.id) + '">' + esc(p.label) + '</option>').join('');
+    sel.value = cfg.preset || 'custom';
+    $('#aiModel').value = cfg.model || '';
+    $('#aiBaseUrl').value = cfg.base_url || '';
+    $('#aiApiKey').value = '';
+    updateAiKeyPlaceholder(cfg);
+    $('#aiTemp').value = cfg.temperature != null ? cfg.temperature : 0.4;
+    $('#aiMaxTokens').value = cfg.max_tokens != null ? cfg.max_tokens : 1800;
+    $('#aiSteps').value = cfg.max_steps != null ? cfg.max_steps : 6;
+    $('#aiPrompt').value = cfg.system_prompt || '';
+    const panel = $('#aiCfg');
+    if (panel) panel.hidden = !state.ai.configOpen;
+    state.ai.formLoaded = true;
+  }
+
+  function paintAiConfig() {
+    const cfg = state.ai.config;
+    const pill = $('#aiModelPill');
+    if (pill) {
+      if (!cfg) {
+        pill.className = 'pill';
+        pill.textContent = '读取配置中…';
+        pill.title = '';
+      } else if (cfg.configured) {
+        pill.className = 'pill green';
+        pill.textContent = '● ' + (cfg.model || '已配置');
+        pill.title = 'API 地址：' + (cfg.base_url || '') +
+          ((cfg.key_from_env || cfg.base_url_from_env || cfg.model_from_env) ? '（部分配置来自环境变量）' : '');
+      } else {
+        pill.className = 'pill gold';
+        pill.textContent = '未配置 · 点「模型配置」';
+        pill.title = '';
+      }
+    }
+    if (cfg && !state.ai.formLoaded && $('#aiPreset')) fillAiConfigForm(cfg);
+    const panel = $('#aiCfg');
+    if (panel) panel.hidden = !state.ai.configOpen;
+    const btn = $('#aiCfgBtn');
+    if (btn) btn.textContent = state.ai.configOpen ? '收起配置' : '模型配置';
+    if (cfg) updateAiKeyPlaceholder(cfg);
+  }
+
+  function openAiConfig(open) {
+    state.ai.configOpen = open !== false;
+    const panel = $('#aiCfg');
+    if (panel) panel.hidden = !state.ai.configOpen;
+    const btn = $('#aiCfgBtn');
+    if (btn) btn.textContent = state.ai.configOpen ? '收起配置' : '模型配置';
+    if (state.ai.configOpen) {
+      const el = state.ai.config && state.ai.config.has_key ? $('#aiModel') : $('#aiApiKey');
+      if (el) el.focus();
+    }
+  }
+
+  function applyAiPreset(id) {
+    const list = (state.ai.config && state.ai.config.presets) || [];
+    const p = list.find((x) => x.id === id);
+    if (!p || p.id === 'custom') return;
+    if ($('#aiBaseUrl')) $('#aiBaseUrl').value = p.base_url || '';
+    if ($('#aiModel')) $('#aiModel').value = p.model || '';
+  }
+
+  function aiConfigFormBody(extra) {
+    const val = (id) => { const el = $('#' + id); return el ? el.value : ''; };
+    const body = {
+      preset: val('aiPreset') || 'custom',
+      base_url: String(val('aiBaseUrl')).trim(),
+      model: String(val('aiModel')).trim(),
+      temperature: parseFloat(val('aiTemp') || '0.4'),
+      max_tokens: parseInt(val('aiMaxTokens') || '1800', 10),
+      max_steps: parseInt(val('aiSteps') || '6', 10),
+      system_prompt: String(val('aiPrompt')).trim(),
+    };
+    if (!isFinite(body.temperature)) body.temperature = 0.4;
+    if (!isFinite(body.max_tokens)) body.max_tokens = 1800;
+    if (!isFinite(body.max_steps)) body.max_steps = 6;
+    const key = String(val('aiApiKey')).trim();
+    if (key) body.api_key = key;
+    return Object.assign(body, extra || {});
+  }
+
+  async function saveAiConfigForm() {
+    const btn = $('[data-act="ai-save-config"]');
+    const status = $('#aiCfgStatus');
+    if (btn) btn.disabled = true;
+    if (status) { status.className = 'ai-cfg-status'; status.textContent = '保存中…'; }
+    try {
+      const r = await api('/api/ai/config', aiConfigFormBody());
+      state.ai.config = r;
+      state.ai.formLoaded = false;
+      fillAiConfigForm(r);
+      paintAiConfig();
+      paintAiFoot();
+      paintAiMessages(false);
+      if (status) { status.className = 'ai-cfg-status ok'; status.textContent = '配置已保存到本机'; }
+      toast('大模型配置已保存');
+    } catch (e) {
+      if (status) { status.className = 'ai-cfg-status err'; status.textContent = '保存失败：' + e.message; }
+      toast('保存失败：' + e.message, true);
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  }
+
+  async function testAiConfigForm() {
+    const btn = $('[data-act="ai-test"]');
+    const status = $('#aiCfgStatus');
+    if (btn) { btn.disabled = true; btn.textContent = '测试中…'; }
+    if (status) { status.className = 'ai-cfg-status'; status.textContent = '正在请求模型接口（最多约 30 秒）…'; }
+    try {
+      const r = await api('/api/ai/test', aiConfigFormBody());
+      if (status) {
+        status.className = 'ai-cfg-status ok';
+        status.textContent = '连接成功 · ' + (r.model || '') +
+          (r.latencyMs != null ? ' · ' + r.latencyMs + ' ms' : '') +
+          ' · 回复「' + (r.reply || '') + '」';
+      }
+      toast('模型连接成功');
+    } catch (e) {
+      if (status) { status.className = 'ai-cfg-status err'; status.textContent = '连接失败：' + e.message; }
+      toast('连接失败：' + e.message, true);
+    } finally {
+      if (btn) { btn.disabled = false; btn.textContent = '测试连接'; }
+    }
+  }
+
+  async function clearAiKey() {
+    if (!confirm('确定清除本机保存的大模型 API Key？')) return;
+    try {
+      const r = await api('/api/ai/config', { clear_key: true });
+      state.ai.config = r;
+      state.ai.formLoaded = false;
+      fillAiConfigForm(r);
+      paintAiConfig();
+      paintAiFoot();
+      paintAiMessages(false);
+      toast('已清除保存的 API Key');
+    } catch (e) { toast('清除失败：' + e.message, true); }
+  }
+
+  function aiWelcomeHtml() {
+    const cfg = state.ai.config;
+    const f = state.result && state.result.fixture;
+    const hasPair = f && f.home && f.away;
+    return '<div class="ai-welcome">' +
+      '<div class="ai-welcome-title">AI 足球分析助手</div>' +
+      '<div class="ai-welcome-text">我会先调用本地模型工具（比赛建模、球队档案、积分榜、球员榜、赛前情报等）拿到真实数据，再结合你的问题给出中文解读。' +
+        (cfg && !cfg.configured
+          ? '<br><b class="ai-gold">当前还没配置大模型</b>：点右上角「模型配置」填写 API 地址 / 模型 / API Key 并保存，或填入本机 Ollama 地址。'
+          : '') +
+      '</div>' +
+      '<div class="ai-welcome-tips">' +
+        (hasPair ? '<span class="pill">当前对阵：<b>' + esc(f.home) + ' vs ' + esc(f.away) + '</b></span>' : '') +
+        '<span class="pill">10 个本地工具</span><span class="pill">多步 Agent 循环</span><span class="pill">流式工具轨迹</span>' +
+      '</div>' +
+    '</div>';
+  }
+
+  function aiTraceHtml(trace, idx, open, live) {
+    const rows = trace.map((t) => {
+      const cls = t.running ? 'run' : (t.ok ? 'ok' : 'err');
+      const stateTxt = t.running ? '运行中…' : (t.ok ? (t.ms != null ? t.ms + ' ms' : '完成') : '失败');
+      const args = String(t.arguments || '').trim();
+      const hasArgs = args && args !== '{}';
+      return '<div class="ai-trace-row ' + cls + '">' +
+        '<div class="ai-trace-row-head">' +
+          (t.running ? '<span class="spinner ai-spin-sm"></span>' : '<span class="ai-tdot"></span>') +
+          '<b>' + esc(aiToolLabel(t.name)) + '</b>' +
+          '<code>' + esc(t.name || '') + '</code>' +
+          '<span class="ai-trace-state">' + esc(stateTxt) + '</span>' +
+        '</div>' +
+        (hasArgs ? '<div class="ai-trace-args">参数：<code>' + esc(args) + '</code></div>' : '') +
+        (t.error ? '<div class="ai-trace-err">' + esc(t.error) + '</div>' : '') +
+        (t.preview ? '<details class="ai-trace-detail"><summary>查看工具返回</summary><pre>' +
+          esc(String(t.preview)) + '</pre></details>' : '') +
+      '</div>';
+    }).join('');
+    if (live) {
+      return '<div class="ai-trace is-open is-live">' +
+        '<div class="ai-trace-head-line"><span class="ai-arrow">▾</span>工具调用轨迹 · 进行中</div>' +
+        '<div class="ai-trace-list">' + rows + '</div></div>';
+    }
+    return '<div class="ai-trace' + (open ? ' is-open' : '') + '">' +
+      '<button class="ai-trace-toggle" type="button" data-act="ai-trace-toggle" data-i="' + idx + '">' +
+        '<span class="ai-arrow">' + (open ? '▾' : '▸') + '</span>工具调用轨迹 · ' + trace.length + ' 项' +
+      '</button>' +
+      (open ? '<div class="ai-trace-list">' + rows + '</div>' : '') +
+    '</div>';
+  }
+
+  function paintAiMessages(scroll) {
+    const box = $('#aiMsgs');
+    if (!box) return;
+    const parts = [];
+    if (!state.ai.messages.length && !state.ai.live) parts.push(aiWelcomeHtml());
+    state.ai.messages.forEach((m, i) => {
+      if (m.role === 'user') {
+        parts.push('<div class="ai-msg user"><div class="ai-bubble">' + esc(m.content) + '</div></div>');
+        return;
+      }
+      const hasTrace = Array.isArray(m.trace) && m.trace.length;
+      let body = m.error
+        ? '<div class="ai-err">' + esc(m.error) + '</div>'
+        : '<div class="ai-md">' + md(m.content || '') + '</div>';
+      if (m.truncated) {
+        body = '<div class="ai-warn">已达到最大工具步数上限，以下是强制收尾的总结</div>' + body;
+      }
+      const metaBits = [];
+      if (m.steps) metaBits.push('工具步数 ' + m.steps);
+      if (m.model) metaBits.push(m.model);
+      if (m.usage && (m.usage.prompt_tokens || m.usage.completion_tokens || m.usage.total_tokens)) {
+        const tk = m.usage.total_tokens || ((m.usage.prompt_tokens || 0) + (m.usage.completion_tokens || 0));
+        metaBits.push('tokens ' + tk);
+      }
+      parts.push('<div class="ai-msg assistant">' +
+        '<div class="ai-role">AI 助手</div>' +
+        '<div class="ai-bubble">' + body +
+          (metaBits.length ? '<div class="ai-meta">' + esc(metaBits.join(' · ')) + '</div>' : '') +
+        '</div>' +
+        (hasTrace ? aiTraceHtml(m.trace, i, !!state.ai.traceOpen[i], false) : '') +
+      '</div>');
+    });
+    if (state.ai.live) {
+      const lv = state.ai.live;
+      parts.push('<div class="ai-msg assistant is-live">' +
+        '<div class="ai-role">AI 助手</div>' +
+        '<div class="ai-bubble"><div class="ai-phase"><span class="spinner"></span>' +
+          esc(lv.phase || '处理中…') + '</div></div>' +
+        (lv.trace && lv.trace.length ? aiTraceHtml(lv.trace, -1, true, true) : '') +
+      '</div>');
+    }
+    box.innerHTML = parts.join('');
+    if (scroll !== false) box.scrollTop = box.scrollHeight;
+  }
+
+  function paintAiQuick() {
+    const box = $('#aiQuick');
+    if (!box) return;
+    const f = state.result && state.result.fixture;
+    const qs = [];
+    if (f && f.home && f.away) {
+      qs.push({
+        label: 'AI 解读 ' + f.home + ' vs ' + f.away,
+        q: '请解读当前对阵：' + f.home + ' vs ' + f.away +
+          (state.params.neutral ? '（中立场）' : '') +
+          '。请调用本地模型工具获取分析、球队档案与必要的赛前情报，给出胜平负倾向、最可能比分、总进球与双方进球判断、让球参考，并说明关键依据与风险点。',
+      });
+    }
+    qs.push({ label: '系统数据概览', q: '帮我概览一下当前系统的数据：数据库里有多少场比赛、多少支球队、覆盖哪些联赛，以及对阵表、球员榜和模型训练的状态。' });
+    qs.push({ label: '英超积分榜', q: '请列出英超联赛积分榜前 10 名，并简单点评前四的格局。' });
+    qs.push({ label: '英超射手榜', q: '请列出英超进球榜前 10 名，并指出谁最有可能争夺金靴。' });
+    qs.push({ label: '未来对阵', q: '对阵表里接下来有哪些比赛？请按日期列出来，并挑一场你最感兴趣的分析一下。' });
+    const h = (f && f.home) || '曼城';
+    const a = (f && f.away) || '阿森纳';
+    qs.push({ label: h + ' 与 ' + a + ' 对比', q: '请对比一下' + h + '和' + a + '两队的实力、近期状态与历史交锋，并分析他们交手的胜负概率。' });
+    box.innerHTML = qs.map((x) =>
+      '<button class="ai-quick-chip" type="button" data-act="ai-quick" data-q="' + esc(x.q) + '">' +
+        esc(x.label) + '</button>').join('');
+  }
+
+  function paintAiFoot() {
+    const el = $('#aiFoot');
+    if (!el) return;
+    const cfg = state.ai.config;
+    const f = state.result && state.result.fixture;
+    if (!cfg) { el.innerHTML = ''; return; }
+    if (!cfg.configured) {
+      el.innerHTML = '<span class="ai-foot-warn">未配置大模型：当前还不能发送消息。</span>' +
+        '<button class="rf-btn" type="button" data-act="ai-config-open">去配置</button>';
+      return;
+    }
+    const src = '数据源 ' + (state.params.dataFile || '—') +
+      (f && f.home && f.away ? ' · 当前对阵 ' + f.home + ' vs ' + f.away : '');
+    const envTxt = (cfg.key_from_env || cfg.base_url_from_env || cfg.model_from_env) ? ' · 部分配置来自环境变量' : '';
+    el.innerHTML = '<span>模型 ' + esc(cfg.model || '') + ' · 本地工具取数 · ' + esc(src) + esc(envTxt) +
+      ' · Enter 发送 / Shift+Enter 换行</span>';
+  }
+
+  function setAiBusyUi(on) {
+    const btn = $('#aiSend');
+    if (!btn) return;
+    btn.textContent = on ? '停止' : '发送';
+    btn.classList.toggle('is-stop', !!on);
+  }
+
+  function autoGrowAiInput() {
+    const el = $('#aiInput');
+    if (!el) return;
+    el.style.height = 'auto';
+    el.style.height = Math.min(el.scrollHeight, 160) + 'px';
+  }
+
+  function clearAiChat() {
+    if (!state.ai.messages.length) { toast('对话已经是空的'); return; }
+    if (!confirm('清空全部对话记录？（只清浏览器本地历史）')) return;
+    state.ai.messages = [];
+    state.ai.traceOpen = Object.create(null);
+    saveAiHistory();
+    paintAiMessages(false);
+  }
+
+  function submitAiInput() {
+    const inp = $('#aiInput');
+    if (!inp) return;
+    if (state.ai.busy) {
+      if (state.ai.abort) state.ai.abort.abort();
+      return;
+    }
+    const v = inp.value.trim();
+    if (!v) return;
+    const ready = !!(state.ai.config && state.ai.config.configured);
+    if (ready) { inp.value = ''; autoGrowAiInput(); }
+    sendAiMessage(v);
+  }
+
+  // 返回 true 表示流里已经给出结论（final 或 error）
+  function handleAiEvent(ev) {
+    if (!ev || !ev.type) return false;
+    const live = state.ai.live;
+    if (ev.type === 'llm_start') {
+      if (live) {
+        live.step = ev.step || 0;
+        live.maxSteps = ev.maxSteps || 0;
+        live.phase = ev.finalizing ? '整理最终回答…'
+          : ('思考中 · 第 ' + (ev.step || 1) + ' / ' + (ev.maxSteps || 6) + ' 步');
+      }
+      paintAiMessages(true);
+      return false;
+    }
+    if (ev.type === 'tool_start') {
+      if (live) {
+        live.phase = '调用工具 · ' + aiToolLabel(ev.name);
+        live.trace.push({
+          step: ev.step, id: ev.id, name: ev.name, arguments: ev.arguments || '',
+          ok: null, ms: null, error: '', preview: '', running: true,
+        });
+      }
+      paintAiMessages(true);
+      return false;
+    }
+    if (ev.type === 'tool_end') {
+      if (live) {
+        let row = live.trace.find((t) => t.id === ev.id && t.running);
+        if (!row) {
+          row = { step: ev.step, id: ev.id, name: ev.name, arguments: '' };
+          live.trace.push(row);
+        }
+        row.ok = !!ev.ok;
+        row.ms = ev.ms;
+        row.error = ev.error || '';
+        row.preview = ev.preview || '';
+        row.running = false;
+        live.phase = '模型阅读工具结果…';
+      }
+      paintAiMessages(true);
+      return false;
+    }
+    if (ev.type === 'final') {
+      state.ai.messages.push({
+        role: 'assistant',
+        content: String(ev.content || ''),
+        trace: Array.isArray(ev.trace) ? ev.trace : (live ? live.trace : []),
+        steps: ev.steps,
+        usage: ev.usage || null,
+        model: ev.model || '',
+        truncated: !!ev.truncated,
+      });
+      state.ai.live = null;
+      paintAiMessages(true);
+      return true;
+    }
+    if (ev.type === 'error') {
+      const msg = String(ev.error || '模型调用失败');
+      state.ai.messages.push({
+        role: 'assistant', content: '', error: msg,
+        trace: live ? live.trace : [],
+      });
+      state.ai.live = null;
+      toast(msg, true);
+      paintAiMessages(true);
+      return true;
+    }
+    return false;
+  }
+
+  async function sendAiMessage(text) {
+    const q = String(text == null ? '' : text).trim();
+    if (!q || state.ai.busy) return;
+    const cfg = await ensureAiConfig();
+    if (!cfg || !cfg.configured) {
+      toast('先展开「模型配置」填写 API Key / 模型并保存', true);
+      openAiConfig(true);
+      return;
+    }
+    if (state.ai.busy) return;
+    state.ai.messages.push({ role: 'user', content: q });
+    if (state.ai.messages.length > 30) state.ai.messages = state.ai.messages.slice(-30);
+    saveAiHistory();
+    state.ai.busy = true;
+    state.ai.live = { phase: '连接模型…', trace: [], step: 0, maxSteps: 0 };
+    const ac = new AbortController();
+    state.ai.abort = ac;
+    setAiBusyUi(true);
+    paintAiMessages(true);
+
+    // 历史只发最近 12 条 user/assistant 文本（错误占位不算内容）
+    const history = state.ai.messages
+      .filter((m) => (m.role === 'user' || m.role === 'assistant') && String(m.content || '').trim())
+      .slice(-12)
+      .map((m) => ({ role: m.role, content: m.content }));
+    const fx = (state.result && state.result.fixture) || {};
+    const ctx = {
+      home: fx.home || state.params.home || '',
+      away: fx.away || state.params.away || '',
+      dataFile: state.params.dataFile || '',
+      tab: state.tab || 'ai',
+    };
+    let concluded = false;
+    try {
+      const res = await fetch('/api/ai/chat', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ messages: history, context: ctx }),
+        signal: ac.signal,
+      });
+      if (!res.ok) {
+        const data = await res.json().catch(() => ({}));
+        throw new Error(data.error || ('请求失败 (' + res.status + ')'));
+      }
+      if (!res.body || !res.body.getReader) {
+        throw new Error('当前浏览器不支持流式读取，请换用新版 Chrome / Edge');
+      }
+      const reader = res.body.getReader();
+      const dec = new TextDecoder('utf-8');
+      let buf = '';
+      const pump = (line) => {
+        const s = line.trim();
+        if (!s) return;
+        let ev;
+        try { ev = JSON.parse(s); } catch (err) { return; }
+        if (handleAiEvent(ev)) concluded = true;
+      };
+      while (true) {
+        const r = await reader.read();
+        if (r.done) break;
+        buf += dec.decode(r.value, { stream: true });
+        let idx;
+        while ((idx = buf.indexOf('\n')) >= 0) {
+          pump(buf.slice(0, idx));
+          buf = buf.slice(idx + 1);
+        }
+      }
+      buf += dec.decode();
+      if (buf.trim()) pump(buf);
+      if (!concluded) throw new Error('模型连接提前断开，没有收到最终回答，请重试');
+    } catch (e) {
+      if (concluded) {
+        /* 已收到结论，忽略收尾阶段的网络中断 */
+      } else if (e && e.name === 'AbortError') {
+        state.ai.messages.push({
+          role: 'assistant', content: '', error: '已停止生成',
+          trace: state.ai.live ? state.ai.live.trace : [],
+        });
+        toast('已停止生成');
+      } else {
+        const msg = (e && e.message) || String(e) || '请求失败';
+        state.ai.messages.push({
+          role: 'assistant', content: '', error: msg,
+          trace: state.ai.live ? state.ai.live.trace : [],
+        });
+        toast(msg, true);
+      }
+    } finally {
+      state.ai.busy = false;
+      state.ai.live = null;
+      state.ai.abort = null;
+      if (state.ai.messages.length > 30) state.ai.messages = state.ai.messages.slice(-30);
+      saveAiHistory();
+      setAiBusyUi(false);
+      paintAiMessages(true);
+    }
+  }
+
+  // 分析页「AI 解读本场」入口
+  function aiExplain() {
+    const d = state.result;
+    const f = d && d.fixture;
+    if (!f || !f.home || !f.away) { toast('先运行一次比赛分析', true); return; }
+    switchTab('ai');
+    sendAiMessage('请解读当前对阵：' + f.home + ' vs ' + f.away +
+      (state.params.neutral ? '（中立场）' : '') +
+      '。请调用本地模型工具获取分析、球队档案与必要的赛前情报，给出胜平负倾向、最可能比分、总进球与双方进球判断、让球参考，并说明关键依据与风险点。');
+  }
+
+  // ---------------------------------------------------------------- 极简安全 Markdown
+  // 先整体转义，再只生成白名单标签；模型输出里的原始 HTML 一律按纯文本显示。
+  function aiInline(raw) {
+    let s = esc(raw);
+    const codes = [];
+    s = s.replace(/`([^`\n]+)`/g, (m, c) => {
+      codes.push(c);
+      return '\u0000C' + (codes.length - 1) + '\u0000';
+    });
+    s = s.replace(/\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)/g,
+      (m, text, url) => '<a href="' + url + '" target="_blank" rel="noopener noreferrer">' + text + '</a>');
+    s = s.replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>');
+    s = s.replace(/__([^_\n]+)__/g, '<strong>$1</strong>');
+    s = s.replace(/(^|[^*])\*([^*\n]+)\*(?!\*)/g, '$1<em>$2</em>');
+    s = s.replace(/\u0000C(\d+)\u0000/g, (m, i) => '<code>' + codes[Number(i)] + '</code>');
+    return s;
+  }
+
+  function md(src) {
+    const lines = String(src == null ? '' : src).replace(/\r\n?/g, '\n').split('\n');
+    const out = [];
+    const n = lines.length;
+    const isTableSep = (l) => /^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)+\|?\s*$/.test(l);
+    const isBlockStart = (l, k) => /^(#{1,4}\s|```|\s*[-*+]\s+|\s*\d+[.、)]\s+|\s*>\s?)/.test(l) ||
+      /^\s*(-{3,}|\*{3,}|_{3,})\s*$/.test(l) ||
+      (l.indexOf('|') >= 0 && k + 1 < n && isTableSep(lines[k + 1]));
+    let i = 0;
+    while (i < n) {
+      const line = lines[i];
+      if (!line.trim()) { i += 1; continue; }
+      // 代码块
+      if (/^```/.test(line.trim())) {
+        const buf = [];
+        i += 1;
+        while (i < n && !/^```/.test(lines[i].trim())) { buf.push(lines[i]); i += 1; }
+        if (i < n) i += 1;
+        out.push('<pre class="ai-code"><code>' + esc(buf.join('\n')) + '</code></pre>');
+        continue;
+      }
+      // 标题（# → h2，页面 h1 留给品牌）
+      const hm = /^(#{1,4})\s+(.+)$/.exec(line);
+      if (hm) {
+        const lvl = Math.min(hm[1].length + 1, 4);
+        out.push('<h' + lvl + ' class="ai-h">' + aiInline(hm[2].trim()) + '</h' + lvl + '>');
+        i += 1;
+        continue;
+      }
+      // 分隔线
+      if (/^\s*(-{3,}|\*{3,}|_{3,})\s*$/.test(line)) {
+        out.push('<hr class="ai-hr">');
+        i += 1;
+        continue;
+      }
+      // 引用块
+      if (/^\s*>\s?/.test(line)) {
+        const buf = [];
+        while (i < n && /^\s*>\s?/.test(lines[i])) {
+          buf.push(lines[i].replace(/^\s*>\s?/, ''));
+          i += 1;
+        }
+        out.push('<blockquote class="ai-quote">' + md(buf.join('\n')) + '</blockquote>');
+        continue;
+      }
+      // 表格
+      if (line.indexOf('|') >= 0 && i + 1 < n && isTableSep(lines[i + 1])) {
+        const parseRow = (l) => l.trim().replace(/^\|/, '').replace(/\|$/, '')
+          .split('|').map((c) => c.trim());
+        const head = parseRow(line);
+        const aligns = parseRow(lines[i + 1]).map((c) =>
+          (/^:-+:$/.test(c) ? 'center' : (/-+:$/.test(c) ? 'right' : '')));
+        i += 2;
+        const rows = [];
+        while (i < n && lines[i].indexOf('|') >= 0 && lines[i].trim()) {
+          rows.push(parseRow(lines[i]));
+          i += 1;
+        }
+        const cell = (tag, txt, k) => '<' + tag +
+          (aligns[k] ? ' style="text-align:' + aligns[k] + '"' : '') + '>' + aiInline(txt) + '</' + tag + '>';
+        const th = head.map((c, k) => cell('th', c, k)).join('');
+        const tb = rows.map((r) => '<tr>' + head.map((_, k) => cell('td', r[k] || '', k)).join('') + '</tr>').join('');
+        out.push('<div class="ai-table-wrap"><table class="ai-md-table"><thead><tr>' + th +
+          '</tr></thead><tbody>' + tb + '</tbody></table></div>');
+        continue;
+      }
+      // 无序列表
+      if (/^\s*[-*+]\s+/.test(line)) {
+        const items = [];
+        while (i < n && /^\s*[-*+]\s+/.test(lines[i])) {
+          items.push('<li>' + aiInline(lines[i].replace(/^\s*[-*+]\s+/, '')) + '</li>');
+          i += 1;
+        }
+        out.push('<ul class="ai-ul">' + items.join('') + '</ul>');
+        continue;
+      }
+      // 有序列表
+      if (/^\s*\d+[.、)]\s+/.test(line)) {
+        const items = [];
+        while (i < n && /^\s*\d+[.、)]\s+/.test(lines[i])) {
+          items.push('<li>' + aiInline(lines[i].replace(/^\s*\d+[.、)]\s+/, '')) + '</li>');
+          i += 1;
+        }
+        out.push('<ol class="ai-ol">' + items.join('') + '</ol>');
+        continue;
+      }
+      // 段落：连续非块起始行合并
+      const buf = [line];
+      i += 1;
+      while (i < n && lines[i].trim() && !isBlockStart(lines[i], i)) {
+        buf.push(lines[i]);
+        i += 1;
+      }
+      out.push('<p class="ai-p">' + buf.map((l) => aiInline(l.trim())).join('<br>') + '</p>');
+    }
+    return out.join('');
+  }
+
   // ---------------------------------------------------------------- 事件
   function bind() {
     $('#datasetSelect').addEventListener('change', (e) => {
@@ -5192,6 +5986,7 @@
       else if (act === 'intel-adj') applyIntelAdj();
       else if (act === 'intel-map-save') saveIntelMap(btn);
       else if (act === 'exp-train') trainExperts();
+      else if (act === 'ai-explain') aiExplain();
     });
     $('#view-analysis').addEventListener('keydown', (e) => {
       if (e.target.closest('.intel-map-row') && e.key === 'Enter') {
@@ -5258,6 +6053,39 @@
     // ---- 数据 tab：旧备份归档 ----
     $('#view-data').addEventListener('click', (e) => {
       if (e.target.closest('#bakClean')) archiveBackups();
+    });
+
+    // ---- AI 助手：聊天 / 配置 / 工具轨迹 ----
+    $('#view-ai').addEventListener('click', (e) => {
+      const btn = e.target.closest('[data-act]');
+      if (!btn) return;
+      const act = btn.dataset.act;
+      if (act === 'ai-send') submitAiInput();
+      else if (act === 'ai-quick') { if (!state.ai.busy) sendAiMessage(btn.dataset.q || ''); }
+      else if (act === 'ai-clear') clearAiChat();
+      else if (act === 'ai-config-toggle') openAiConfig(!state.ai.configOpen);
+      else if (act === 'ai-config-open') openAiConfig(true);
+      else if (act === 'ai-save-config') saveAiConfigForm();
+      else if (act === 'ai-test') testAiConfigForm();
+      else if (act === 'ai-clear-key') clearAiKey();
+      else if (act === 'ai-trace-toggle') {
+        const idx = btn.dataset.i;
+        state.ai.traceOpen[idx] = !state.ai.traceOpen[idx];
+        paintAiMessages(false);
+      }
+    });
+    $('#view-ai').addEventListener('change', (e) => {
+      if (e.target.id === 'aiPreset') applyAiPreset(e.target.value);
+    });
+    $('#view-ai').addEventListener('keydown', (e) => {
+      if (e.target.id !== 'aiInput') return;
+      if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
+        e.preventDefault();
+        submitAiInput();
+      }
+    });
+    $('#view-ai').addEventListener('input', (e) => {
+      if (e.target.id === 'aiInput') autoGrowAiInput();
     });
 
     $('#tabs').addEventListener('click', (e) => {

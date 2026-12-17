@@ -44,6 +44,8 @@ import ai_layer
 import fixtures as fixtures_mod
 import player_stats
 import team_logos
+import llm_agent
+import agent_tools
 
 WEB_DIR = os.path.join(BASE_DIR, "web")
 UPLOAD_DIR = os.path.join(BASE_DIR, "数据")
@@ -406,6 +408,7 @@ DEFAULT_LEAGUE_STRENGTH = {
     "葡超": 0.88, "荷甲": 0.87, "土超": 0.84, "比甲": 0.82, "奥甲": 0.79,
     "希超": 0.77, "苏超": 0.75, "瑞士超": 0.75, "捷甲": 0.74, "丹超": 0.73,
     "挪超": 0.71, "乌超": 0.70, "塞超": 0.67, "斯洛伐克超": 0.64, "阿塞拜疆超": 0.60,
+    "南非超": 0.65,
 }
 
 # 常见球队 → 联赛（自动识别建议，用户可在页面里随时调整）
@@ -443,6 +446,9 @@ for _lg, _names in {
     "塞超": "贝尔格莱德红星 游击者 游击队",
     "斯洛伐克超": "布拉迪斯 布拉迪斯拉发 日利纳 布拉迪斯拉发斯洛万",
     "阿塞拜疆超": "萨拉巴赫 卡拉巴赫 萨巴巴库",
+    "南非超": "马姆洛迪日落 马姆洛迪 TS银河 凯撒酋长 马鲁莫加兰茨 阿马祖鲁 米尔福德 金箭 "
+             "西韦莱莱 奇帕联 理查兹湾 德班城 克鲁格联 波罗克瓦尼城 马盖西 斯泰伦博斯 "
+             "奥兰多海盗 轨道学院 塞库库内联 超级体育联 开普敦城",
 }.items():
     for _n in _names.split():
         LEAGUE_GUESS[_n] = _lg
@@ -3007,6 +3013,51 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def _ai_chat(self, req):
+        """AI 助手对话：默认 NDJSON 流式（事件逐行推送），stream=False 走同步 JSON。"""
+        messages = req.get("messages")
+        if not isinstance(messages, list) or not messages:
+            raise ValueError("缺少对话内容（messages）")
+        cfg = llm_agent.load_config()
+        llm_agent.ensure_ready(cfg)      # 未配置时抛 LLMError(ValueError) → 400
+        tool_specs, registry = agent_tools.build_tools()
+        context = req.get("context") if isinstance(req.get("context"), dict) else {}
+        if req.get("stream") is False:
+            self.send_json(llm_agent.run_agent(
+                messages, tool_specs, registry, config=cfg, context=context))
+            return
+
+        # HTTP/1.0 无 Content-Length：靠 Connection: close 告知客户端流结束
+        self.send_response(200)
+        self.send_header("Content-Type", "application/x-ndjson; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Accel-Buffering", "no")
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.close_connection = True
+        closed = [False]
+
+        def write_ev(ev):
+            if closed[0]:
+                return
+            line = json.dumps(ev, ensure_ascii=False) + "\n"
+            try:
+                self.wfile.write(line.encode("utf-8"))
+                self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+                closed[0] = True
+
+        try:
+            llm_agent.run_agent(messages, tool_specs, registry,
+                                on_event=write_ev, config=cfg, context=context)
+        except llm_agent.LLMError as e:
+            write_ev({"type": "error", "error": str(e)})
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            pass
+        except Exception as e:
+            traceback.print_exc()
+            write_ev({"type": "error", "error": "服务端错误：%s" % e})
+
     # ---------- 路由 ----------
     def do_GET(self):
         path = self.path.split("?")[0]
@@ -3072,6 +3123,9 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_json({"data": player_stats.load(),
                                 "status": player_stats.status()})
                 return
+            if path == "/api/ai/config":
+                self.send_json(llm_agent.public_config())
+                return
             if path == "/api/logos":
                 # 队徽：已解析的 中文队名→FotMob id；缺失的触发后台增量解析
                 try:
@@ -3110,7 +3164,14 @@ class Handler(BaseHTTPRequestHandler):
         path = self.path.split("?")[0]
         try:
             req = self.read_json()
-            if path == "/api/analyze":
+            if path == "/api/ai/chat":
+                self._ai_chat(req)
+                return
+            if path == "/api/ai/config":
+                self.send_json(llm_agent.save_config(req))
+            elif path == "/api/ai/test":
+                self.send_json(llm_agent.test_connection(req))
+            elif path == "/api/analyze":
                 self.send_json(analyze(req))
             elif path == "/api/backtest":
                 self.send_json(run_backtest(req))

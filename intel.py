@@ -1,61 +1,69 @@
 # -*- coding: utf-8 -*-
 """
 =====================================================================
-赛前情报 · FotMob 数据通道
+赛前情报 · ESPN 公共数据接口通道
 ---------------------------------------------------------------------
-从 FotMob（fotmob.com，英文名）抓取赛前情报：
-  - 预计首发（lineupType=predicted）/ 官方首发（standard）
-  - 伤停/停赛名单（unavailability.type / expectedReturn / seasonRating）
-  - 球场 / 裁判 / 上座（matchFacts.infoBox，随阵容页一起缓存）
-  - 比赛状态 / 红牌 / 点球等比赛内事件（matchFacts.events，仅提示：赛前模型不包含）
-  - 球员赛季评分 → 位置分组 → 对位评分
+从 ESPN 公开的 soccer API（无密钥、无需登录）抓取赛前情报：
+  - 对阵定位：核心 API 球队日程（跨赛事，按 179 天分片）+ 赛季赛程兜底
+  - 常规首发：本场已公布/已赛用比赛摘要真实首发；赛前未发布时取最近
+    1~2 场已赛比赛的真实首发（lineupType=squad），再不行按球队名单估算
+  - 伤停名单：球队名单 injuries + status（目前只有部分联赛有记录）
+  - 球员数据：赛季出场 / 进球 / 助攻 / 扑救等 → 估算能力分（basis=stats）
+  - 球场 / 裁判 / 上座（比赛摘要 gameInfo）
+  - 比赛状态 / 红牌 / 点球等比赛内事件（keyEvents，仅提示）
   - 折算成「赛前修正」建议系数（att/def），由前端确认后应用
 
-零第三方依赖：urllib 抓页面 → 解析内嵌 __NEXT_DATA__ JSON。
-懂球帝等站点对脚本请求有 WAF 拦截（实测 403/567），FotMob 稳定可达，
-队名走「数据/队名对照.json」（中文 → 英文，用户可改）。
+零第三方依赖：urllib 请求 JSON 接口。队名走「数据/队名对照.json」
+（中文 → 英文|FotMob id|ESPN id，用户可改；后两段可留空）。
+FotMob 的搜索建议接口仅保留给队徽解析（team_logos.py）使用。
 
 抓取失败一律抛 ValueError，由接口层转成可读提示，绝不影响分析主流程。
-网络层带指数退避重试（限流时等更久并轮换 UA）；成功的球队页 /
-阵容页 / 整份情报会落盘到 数据/情报缓存/，实时抓取失败时自动回退
-最近的缓存并在结果里标注 stale，保证「有时候抓不到」也能继续用。
+各接口结果落盘到 数据/情报缓存/，实时抓取失败时自动回退最近的缓存，
+整份情报回退时在结果里标注 stale。
 =====================================================================
 """
 
+import datetime
 import json
-import math
 import os
 import re
 import threading
 import time
+import unicodedata
 import urllib.parse as uparse
 import urllib.request as ureq
 from concurrent.futures import ThreadPoolExecutor
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 MAP_FILE = os.path.join(BASE_DIR, "数据", "队名对照.json")
-
-TIMEOUT = 15                   # 搜索接口很快；比赛页单独用 TIMEOUT_PAGE
-TIMEOUT_PAGE = 40              # 比赛/球队页 1.8MB，慢时容易超时
-CACHE_TTL = 300                 # 阵容临场会变，缓存 5 分钟
+LEAGUE_FILE = os.path.join(BASE_DIR, "数据", "联赛配置.json")
 CACHE_DIR = os.path.join(BASE_DIR, "数据", "情报缓存")
-DISK_TTL_TEAM = 6 * 3600        # 球队页落盘缓存：赛程/名单变化慢
-DISK_TTL_LU = 2 * 3600          # 阵容页落盘缓存
-STALE_MAX = 14 * 24 * 3600      # 实时失败时最多回退 14 天前的整份情报
+
+ESPN_SITE = "https://site.api.espn.com/apis/site/v2/sports/soccer"
+ESPN_CORE = "https://sports.core.api.espn.com/v2/sports/soccer"
+ESPN_SEARCH = "https://site.web.api.espn.com/apis/search/v2"
+
+CACHE_TTL = 300                  # 整份情报内存缓存：临场阵容会变，5 分钟
+STALE_MAX = 14 * 24 * 3600       # 实时失败时最多回退 14 天前的整份情报
+DISK_TTL_ROSTER = 6 * 3600       # 球队名单落盘缓存：赛季数据变化慢
+DISK_TTL_SCHED = 6 * 3600        # 赛程 / 常规首发落盘缓存
+DISK_TTL_SUMMARY = 2 * 3600      # 比赛摘要落盘缓存
+DISK_TTL_EVENTS = 6 * 3600       # 球队跨赛事事件列表落盘缓存
+DISK_TTL_LOOKUP = 7 * 24 * 3600  # 队名 → ESPN 球队 / 联赛球队列表落盘缓存
 _LOCK = threading.Lock()
-_CACHE = {}                     # key -> (ts, data)
+_CACHE = {}                      # key -> (ts, data)
 
 _HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
                   "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
-    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-    "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+    "Accept": "application/json,text/plain,*/*",
+    "Accept-Language": "en-US,en;q=0.9",
 }
-# 重试时轮换的备选 UA（偶尔被 WAF 盯上时换身份能绕过）
+# 重试时轮换的备选 UA
 _UA_ALT = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
            "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
 
-# 内置队名对照（中文 → FotMob 英文名）；文件里同名的键优先
+# 内置队名对照（中文 → 英文名）；文件里同名的键优先
 DEFAULT_MAP = {
     # 英超 / 英冠
     "曼城": "Manchester City", "阿森纳": "Arsenal", "利物浦": "Liverpool",
@@ -132,15 +140,12 @@ DEFAULT_MAP = {
     "费伦兹瓦罗斯": "Ferencváros", "阿拉拉特亚美尼亚": "Ararat-Armenia",
     "AEL": "AEL Limassol", "SBV": "Excelsior", "Sestao": "Sestao River",
     "乌尼奥山": "União de Leiria",
+    # 南非
+    "马姆洛迪日落": "Mamelodi Sundowns", "马姆洛迪": "Mamelodi Sundowns",
+    "马梅洛迪日落": "Mamelodi Sundowns", "马梅洛迪": "Mamelodi Sundowns",
 }
 
-# FotMob 的 usualPlayingPositionId：0 门将 / 1 后卫 / 2 中场 / 3 前锋
-POS_GROUP = {0: "gk", 1: "def", 2: "mid", 3: "att"}
 POS_LABEL = {"gk": "门将", "def": "后卫", "mid": "中场", "att": "前锋"}
-# squad 页的分组标题 → 位置组
-SQUAD_GROUP = {"keepers": "gk", "defenders": "def",
-               "midfielders": "mid", "attackers": "att"}
-POS_ID = {"gk": 0, "def": 1, "mid": 2, "att": 3}
 # 常规首发估算：按 1-4-4-2 逐位置取能力分最高的
 SQUAD_NEED = {"gk": 1, "def": 4, "mid": 4, "att": 2}
 # 缺阵影响：评分高于 6.9 的球员才计入，按 (评分-6.9)×0.45 折算
@@ -149,52 +154,55 @@ MISS_K = 0.45
 
 
 # ---------------------------------------------------------------------
-# 基础抓取
+# 基础抓取与缓存
 # ---------------------------------------------------------------------
-def _fetch(url, timeout=None):
-    """抓 URL 文本；失败自动重试两次（退避 + 轮换 UA），限流时等更久。"""
+def _fetch(url, timeout=20):
+    """抓 URL 文本；失败自动重试（退避 + 轮换 UA），404 立即返回。"""
     last = None
     for i in range(3):
         try:
             headers = dict(_HEADERS)
-            if i:
+            if i % 2:
                 headers["User-Agent"] = _UA_ALT
             req = ureq.Request(url, headers=headers)
-            with ureq.urlopen(req, timeout=timeout or TIMEOUT) as r:
+            with ureq.urlopen(req, timeout=timeout) as r:
                 return r.read().decode("utf-8", "ignore")
-        except Exception as e:   # 超时/连接重置/5xx/限流都值得再试
+        except Exception as e:
             last = e
+            code = getattr(e, "code", None)
+            if code == 404:
+                break
             if i < 2:
-                code = getattr(e, "code", None)
-                # 403/429 是限流信号，等久一点；普通网络错误快速重试
-                time.sleep(3.0 if code in (403, 429) else (1.0 if i == 0 else 2.5))
+                time.sleep(1.2 if code in (403, 429) else (0.5 if i == 0 else 1.2))
     code = getattr(last, "code", None)
     if code in (403, 429):
-        hint = "FotMob 限流（HTTP %s），建议约 30 秒后再试" % code
+        hint = "数据接口限流（HTTP %s），建议约 30 秒后再试" % code
+    elif code == 404:
+        hint = "数据源没有这项数据（HTTP 404）"
     else:
-        hint = "网络超时或 FotMob 拒绝请求，已自动重试 3 次"
+        hint = "网络超时或数据源拒绝请求，已自动重试 3 次"
     raise ValueError("抓取失败（%s）：%s" % (hint, str(last)[:80]))
 
 
-def _next_data(url, timeout=None):
-    txt = _fetch(url, timeout=timeout or TIMEOUT_PAGE)
-    m = re.search(r'<script id="__NEXT_DATA__"[^>]*>(.*?)</script>', txt, re.S)
-    if not m:
-        raise ValueError("FotMob 页面结构变化，解析不到内嵌数据（稍后重试或手动录入）")
-    return json.loads(m.group(1))
+def _get_json(url, timeout=20):
+    txt = _fetch(url, timeout=timeout)
+    try:
+        return json.loads(txt)
+    except (ValueError, TypeError):
+        raise ValueError("数据接口返回异常（可能被限流），请稍后重试")
 
 
-def _cache_get(key):
+def _cache_get(key, ttl=None):
     with _LOCK:
         hit = _CACHE.get(key)
-    if hit and time.time() - hit[0] < CACHE_TTL:
+    if hit and time.time() - hit[0] < (ttl if ttl is not None else CACHE_TTL):
         return hit[1]
     return None
 
 
 def _cache_put(key, data):
     with _LOCK:
-        if len(_CACHE) > 64:
+        if len(_CACHE) > 128:
             _CACHE.clear()
         _CACHE[key] = (time.time(), data)
 
@@ -231,7 +239,7 @@ def _disk_get(key, max_age):
     return None
 
 
-def _disk_prune(limit=400):
+def _disk_prune(limit=600):
     """缓存文件过多时删最旧的，避免目录无限增长。"""
     try:
         names = [os.path.join(CACHE_DIR, n) for n in os.listdir(CACHE_DIR)
@@ -246,7 +254,7 @@ def _disk_prune(limit=400):
 
 
 def suggest(term):
-    """FotMob 搜索建议：球队与比赛两类（缓存 5 分钟）。"""
+    """FotMob 搜索建议（队徽解析 team_logos.py 仍在用；缓存 5 分钟）。"""
     term = str(term or "").strip()
     key = "sug:" + term.lower()
     cached = _cache_get(key)
@@ -255,7 +263,7 @@ def suggest(term):
     url = ("https://apigw.fotmob.com/searchapi/suggest?term=%s&lang=en"
            % uparse.quote(term))
     try:
-        d = json.loads(_fetch(url))
+        d = json.loads(_fetch(url, timeout=10))
     except json.JSONDecodeError:
         raise ValueError("FotMob 搜索接口返回异常（可能被限流），请稍后重试")
     teams, matches = [], []
@@ -291,14 +299,9 @@ def _senior(teams):
     return (good or teams or [None])[0]
 
 
-def team_lookup(en_name):
-    """按英文名找 FotMob 球队；搜不到返回 None。"""
-    ts = suggest(en_name).get("teams") or []
-    return _senior(ts)
-
-
 # ---------------------------------------------------------------------
 # 队名对照：内置表 + 数据/队名对照.json（用户可改）
+# 值格式：English|FotMobId|ESPNId（后两段可为空，老的两段格式兼容）
 # ---------------------------------------------------------------------
 def load_map():
     m = dict(DEFAULT_MAP)
@@ -323,15 +326,459 @@ def dump_map(mapping):
         json.dump(mapping, f, ensure_ascii=False, indent=2, sort_keys=True)
 
 
+def _map_parts(cn, m=None):
+    """解析映射值，返回 (英文名, FotMob id, ESPN id)。"""
+    m = m if m is not None else load_map()
+    v = m.get(str(cn or "").strip())
+    if not v:
+        return None, None, None
+    parts = [x.strip() for x in str(v).split("|")]
+    name = parts[0] if parts and parts[0] else None
+    fm_id = parts[1] if len(parts) > 1 and parts[1].isdigit() else None
+    espn_id = parts[2] if len(parts) > 2 and parts[2].isdigit() else None
+    return name, fm_id, espn_id
+
+
+def _map_entry(cn, m=None):
+    """映射表取出 (英文名, FotMob id)（team_logos.py 仍依赖此签名）。"""
+    name, fm_id, _ = _map_parts(cn, m)
+    return name, fm_id
+
+
+def _map_espn_id(cn, m=None):
+    return _map_parts(cn, m)[2]
+
+
+# ---------------------------------------------------------------------
+# 中文队名 → 联赛 → ESPN 联赛 slug（用于搜索消歧与名单接口路径）
+# ---------------------------------------------------------------------
+LEAGUE_SLUG = {
+    "英超": "eng.1", "西甲": "esp.1", "意甲": "ita.1", "德甲": "ger.1", "法甲": "fra.1",
+    "荷甲": "ned.1", "葡超": "por.1", "土超": "tur.1", "比甲": "bel.1", "奥甲": "aut.1",
+    "苏超": "sco.1", "瑞士超": "sui.1", "希超": "gre.1", "捷甲": "cze.1", "丹超": "den.1",
+    "挪超": "nor.1", "乌超": "ukr.1", "塞超": "srb.1", "斯洛伐克超": "svk.1",
+    "阿塞拜疆超": "aze.1", "南非超": "rsa.1",
+}
+
+
+def _league_cfg_cached():
+    """数据/联赛配置.json 的 teams（中文 → 联赛），缓存 60 秒。"""
+    cached = _cache_get("lgcfg", 60)
+    if cached is not None:
+        return cached
+    teams = {}
+    try:
+        with open(LEAGUE_FILE, "r", encoding="utf-8-sig") as f:
+            raw = json.load(f)
+        teams = raw.get("teams") or {}
+        if not isinstance(teams, dict):
+            teams = {}
+    except Exception:
+        teams = {}
+    _cache_put("lgcfg", teams)
+    return teams
+
+
+def _hint_slug(cn):
+    lg = _league_cfg_cached().get(str(cn or "").strip())
+    return LEAGUE_SLUG.get(lg) if lg else None
+
+
+# ---------------------------------------------------------------------
+# ESPN 队名搜索与消歧
+# ---------------------------------------------------------------------
+# 实测 ESPN 搜索的别名/异名（小写原文 → 候选查询词，命中后按可信查询计分）
+_ALIAS = {
+    "inter milan": ["Internazionale"],
+    "rennes": ["Stade Rennais"],
+    "1. fc köln": ["Cologne"],
+    "1. fc koln": ["Cologne"],
+    "koln": ["Cologne"],
+    "fc copenhagen": ["København"],
+    "red bull salzburg": ["RB Salzburg", "Salzburg"],
+    "hamburger sv": ["Hamburg SV", "Hamburg"],
+    "hertha bsc": ["Hertha Berlin"],
+    "hamkam": ["Hamarkameratene"],
+    "deportivo la coruña": ["Deportivo La Coruna", "Deportivo"],
+    "sabah": ["Sabah FK"],
+    "araz pfk": ["Araz"],
+    "amed sportif": ["Amed SFK"],
+    "willem ii": ["Willem II"],
+    "nîmes": ["Nimes"],
+}
+# 不同语言写法 → ESPN 使用的英文写法
+_EXONYM = {
+    "münchen": "munich", "munchen": "munich", "københavn": "kobenhavn",
+    "nîmes": "nimes", "málaga": "malaga",
+}
+# 俱乐部前后缀等泛化词，匹配时权重低、可省略
+_GENERIC = {
+    "fc", "sc", "sv", "vfb", "vfl", "tsg", "fsv", "ssv", "ac", "as", "afc",
+    "cf", "cd", "ca", "cl", "club", "de", "do", "calcio", "cp", "sl", "sd",
+    "ud", "rcd", "ad", "fk", "bk", "sk", "if", "ik", "nk", "hnk", "krc",
+    "rsc", "ogc", "aj", "sm", "ea", "ff", "aik", "sad", "pfk", "rb", "the",
+    "of", "team",
+}
+# 过滤女足/青年队/二队（注意不按 "II"/单字母过滤：Willem II 是真实俱乐部）
+_BAD_NAME = re.compile(
+    r"(women|ladies|feminin|femenino|femminile|frauen|女足|women's|youth|"
+    r"juniors?\b|reserves?\b|academy\b|castilla|jong\b|\bu-?\d{2}\b|\bu\d{2}\b)",
+    re.I)
+_BAD_SLUG_KEYS = ("wchampions", "w.europa", "w.copa", "w.qualifiers",
+                  "w.champions", "wwc", "women", "nwsl", "w.knvb", "w.coupe")
+
+
+def _norm_ascii(s):
+    s = unicodedata.normalize("NFKD", str(s or ""))
+    s = "".join(ch for ch in s if not unicodedata.combining(ch))
+    for a, b in (("ø", "o"), ("Ø", "O"), ("æ", "ae"), ("Æ", "AE"),
+                 ("ß", "ss"), ("ł", "l"), ("Ł", "L")):
+        s = s.replace(a, b)
+    return re.sub(r"[^0-9A-Za-z]+", " ", s).strip()
+
+
+def _tokens(s):
+    return [t for t in _norm_ascii(s).lower().split() if len(t) > 1]
+
+
+def _is_bad_slug(slug):
+    s = str(slug or "").lower()
+    if not s:
+        return False
+    if s.endswith(".w.1") or ".w." in s:
+        return True
+    return any(k in s for k in _BAD_SLUG_KEYS)
+
+
+def _score_name(q, cand):
+    """查询词与候选队名的相似度（0~100）。"""
+    qn = " ".join(_tokens(q))
+    cn = " ".join(_tokens(cand))
+    if not qn or not cn:
+        return 0
+    if qn == cn:
+        return 100
+    if qn in cn or cn in qn:
+        return 82
+    qt, ct = qn.split(), cn.split()
+    qs, cs = set(qt), set(ct)
+    inter = qs & cs
+    if inter:
+        cov = len(inter) / len(qs)
+        extra = [t for t in (cs - qs) if t not in _GENERIC]
+        pen = len(extra) / max(len(cs), 1)
+        return max(0.0, 50 + 35 * cov - 45 * pen)
+    best = 0.0
+    for a in qs:
+        if len(a) < 3:
+            continue
+        for b in cs:
+            if len(b) < 3:
+                continue
+            if b.startswith(a) or a.startswith(b):
+                best = max(best, 40 + 20 * min(len(a), len(b)) / max(len(a), len(b)))
+    return best
+
+
+def _espn_search(term):
+    """ESPN 搜索球队：只保留足球球队（s:600~t:），过滤女足/青年队。"""
+    url = "%s?query=%s&sport=soccer&limit=20" % (ESPN_SEARCH, uparse.quote(term))
+    d = _get_json(url, timeout=15)
+    teams = []
+    for grp in d.get("results") or []:
+        if grp.get("type") != "team":
+            continue
+        for c in grp.get("contents") or []:
+            uid = str(c.get("uid") or "")
+            m = re.match(r"^s:600~t:(\d+)$", uid)
+            if not m:
+                continue
+            name = str(c.get("displayName") or "").strip()
+            slug = str(c.get("defaultLeagueSlug") or "")
+            if not name or _BAD_NAME.search(name) or _is_bad_slug(slug):
+                continue
+            teams.append({"id": m.group(1), "name": name, "slug": slug,
+                          "league": str(c.get("subtitle") or "")})
+    return teams
+
+
+def _query_variants(en):
+    """生成搜索词变体 [(query, trusted)]：trusted 表示别名/异名查询。"""
+    en = str(en or "").strip()
+    out = []
+
+    def add(v, trusted):
+        v = str(v or "").strip()
+        if not v:
+            return
+        low = v.lower()
+        for i, (q, t) in enumerate(out):
+            if q.lower() == low:
+                if trusted and not t:
+                    out[i] = (q, True)
+                return
+        out.append((v, bool(trusted)))
+
+    add(en, False)
+    for v in _ALIAS.get(en.lower(), []):
+        add(v, True)
+    ex = en
+    changed = False
+    for a, b in _EXONYM.items():
+        if a in ex.lower():
+            ex = re.sub(re.escape(a), b, ex, flags=re.I)
+            changed = True
+    if changed and ex != en:
+        add(ex, True)
+    na = _norm_ascii(en)
+    add(na, False)
+    toks = na.split()
+    keep = [t for t in toks if t.lower() not in _GENERIC and len(t) > 1]
+    if keep and len(keep) < len(toks):
+        add(" ".join(keep), False)
+    if keep and len(keep) > 1:
+        add(keep[0], False)
+        add(keep[-1], False)
+    return out
+
+
+def _best_of(pool, hint):
+    best = None
+    for c in pool:
+        sc = c.get("score") or 0
+        ranked = sc + (100 if hint and c.get("slug") == hint and sc >= 55 else 0)
+        if best is None or ranked > best.get("rank", -1):
+            item = dict(c)
+            item["rank"] = ranked
+            best = item
+    return best
+
+
+def _league_teams(slug):
+    """ESPN 联赛球队列表（用于 hint 联赛内消歧兜底；缓存 6h + 7 天）。"""
+    slug = str(slug or "").strip()
+    if not slug:
+        return []
+    key = "elt:" + slug
+    cached = _cache_get(key, DISK_TTL_LOOKUP)
+    if cached is not None:
+        return list(cached)
+    hit = _disk_get(key, DISK_TTL_LOOKUP)
+    if hit is not None:
+        _cache_put(key, hit[1])
+        return list(hit[1] or [])
+    try:
+        d = _get_json("%s/%s/teams" % (ESPN_SITE, slug), timeout=20)
+    except Exception:
+        return []
+    out = []
+    for grp in d.get("sports") or []:
+        for lg in grp.get("leagues") or []:
+            for t in lg.get("teams") or []:
+                tm = t.get("team") or {}
+                tid = str(tm.get("id") or "").strip()
+                name = str(tm.get("displayName") or "").strip()
+                if tid and name:
+                    out.append({"id": tid, "name": name, "slug": slug,
+                                "league": str(lg.get("name") or "")})
+    if out:
+        _cache_put(key, out)
+        _disk_put(key, out)
+    return out
+
+
+def _team_detail(tid):
+    """ESPN 球队详情 → {id, name, slug, league}（slug 从 defaultLeague.links 提取）。"""
+    tid = str(tid or "").strip()
+    if not tid or not tid.isdigit():
+        return None
+    key = "etd:" + tid
+    cached = _cache_get(key, DISK_TTL_LOOKUP)
+    if cached is not None:
+        return dict(cached) if cached else None
+    hit = _disk_get(key, DISK_TTL_LOOKUP)
+    if hit is not None:
+        _cache_put(key, hit[1])
+        return dict(hit[1]) if hit[1] else None
+    try:
+        d = _get_json("%s/all/teams/%s" % (ESPN_SITE, tid), timeout=20)
+    except Exception:
+        return None
+    team = d.get("team") or {}
+    name = str(team.get("displayName") or "").strip()
+    dlg = team.get("defaultLeague") or {}
+    slug = ""
+    for link in dlg.get("links") or []:
+        m = re.search(r"/league/_/name/([^/?#]+)", str(link.get("href") or ""))
+        if m:
+            slug = m.group(1)
+            break
+    if not slug:
+        for link in team.get("links") or []:
+            m = re.search(r"/league/_/name/([^/?#]+)", str(link.get("href") or ""))
+            if m:
+                slug = m.group(1)
+                break
+    if not slug:
+        slug = str(team.get("defaultLeagueSlug") or "")
+    out = {"id": tid, "name": name, "slug": slug,
+           "league": str(dlg.get("name") or "")}
+    if name or slug:
+        _cache_put(key, out)
+        _disk_put(key, out)
+    return out
+
+
+def team_lookup(en, hint=None):
+    """按英文名找 ESPN 球队；hint 为联赛 slug（如 eng.1），用于消歧。
+
+    返回 {id, name, slug, league, score}，搜不到返回 None。多查询变体累计候选，
+    每个候选按「原英文名 vs 候选名」和「可信别名查询 vs 候选名」取较高分。
+    """
+    en = str(en or "").strip()
+    if not en:
+        return None
+    key = "etm:%s|%s" % (en.lower(), hint or "")
+    cached = _cache_get(key, DISK_TTL_LOOKUP)
+    if cached is not None:
+        return dict(cached)
+    if _cache_get("etmn:" + key, 1800):
+        return None
+    hit = _disk_get(key, DISK_TTL_LOOKUP)
+    if hit is not None and hit[1]:
+        _cache_put(key, hit[1])
+        return dict(hit[1])
+    pool = {}
+    found_any = False
+    best = None
+
+    def merge(res, q, trusted):
+        nonlocal found_any
+        for c in res:
+            found_any = True
+            cid = c["id"]
+            sc = _score_name(en, c["name"])
+            if trusted:
+                sc = max(sc, _score_name(q, c["name"]))
+            prev = pool.get(cid)
+            if prev is None:
+                item = dict(c)
+                item["score"] = sc
+                pool[cid] = item
+            elif sc > prev["score"]:
+                prev["score"] = sc
+
+    for q, trusted in _query_variants(en):
+        try:
+            res = _espn_search(q)
+        except Exception:
+            res = []
+        merge(res, q, trusted)
+        best = _best_of(list(pool.values()), hint)
+        if best and best["score"] >= 88:
+            break
+    if hint and (not best or best["score"] < 55):
+        for c in _league_teams(hint):
+            found_any = True
+            cid = c["id"]
+            sc = _score_name(en, c["name"])
+            prev = pool.get(cid)
+            if prev is None:
+                item = dict(c)
+                item["score"] = sc
+                pool[cid] = item
+            elif sc > prev["score"]:
+                prev["score"] = sc
+        best = _best_of(list(pool.values()), hint)
+    if best and best["score"] >= 55:
+        out = {"id": best["id"], "name": best["name"],
+               "slug": best.get("slug") or "",
+               "league": best.get("league") or "",
+               "score": round(float(best["score"]), 1)}
+        _cache_put(key, out)
+        _disk_put(key, out)
+        return out
+    if found_any:
+        _cache_put(key, {})
+        _disk_put(key, {})
+    else:
+        _cache_put("etmn:" + key, True)
+    return None
+
+
+def _team_info(cn, en):
+    """解析球队的 ESPN 信息 → {id, name, slug, slugs, league}。"""
+    hint = _hint_slug(cn)
+    _, _, eid = _map_parts(cn)
+    key = "einfo:%s|%s|%s" % (eid or "", str(en).lower(), hint or "")
+    cached = _cache_get(key, DISK_TTL_LOOKUP)
+    if cached is not None:
+        return dict(cached)
+    hit = _disk_get(key, DISK_TTL_LOOKUP)
+    if hit is not None and hit[1]:
+        _cache_put(key, hit[1])
+        return dict(hit[1])
+    detail = None
+    found = None
+    if eid:
+        detail = _team_detail(eid)
+        if detail and detail.get("name"):
+            found = {"id": eid, "name": detail["name"],
+                     "slug": detail.get("slug") or "",
+                     "league": detail.get("league") or ""}
+    if not found:
+        found = team_lookup(en, hint)
+    if not found:
+        raise ValueError("队名对照里没有「%s」：ESPN 没搜到英文名「%s」，"
+                         "请绑定它的英文名（例如 \"Manchester City\"）" % (cn, en))
+    tid = str(found["id"])
+    if not detail:
+        detail = _team_detail(tid)
+    name = (detail or {}).get("name") or found.get("name") or en
+    slug = (detail or {}).get("slug") or found.get("slug") or ""
+    league = (detail or {}).get("league") or found.get("league") or ""
+    slugs = []
+    for s in (slug, found.get("slug") or "", hint or ""):
+        s = str(s or "").strip()
+        if s and s not in slugs:
+            slugs.append(s)
+    out = {"id": tid, "name": name, "slug": slug, "slugs": slugs, "league": league}
+    _cache_put(key, out)
+    _disk_put(key, out)
+    return out
+
+
+def resolve_team(cn):
+    """中文队名 → 英文名。映射表优先；没有映射时用中文搜索兜底。
+
+    返回 (en_name, auto)：auto=True 表示是搜索自动识别的，用户应核对。
+    """
+    cn = str(cn or "").strip()
+    if not cn:
+        raise ValueError("球队名不能为空")
+    name, _, _ = _map_parts(cn)
+    if name:
+        return name, False
+    try:
+        ts = suggest(cn).get("teams") or []
+    except Exception:
+        ts = []
+    hit = _senior(ts)
+    if hit:
+        return hit["name"], True
+    raise ValueError("队名对照里没有「%s」：请绑定它的英文名（例如 \"Manchester City\"）" % cn)
+
+
 def save_mapping(cn, en):
-    """校验英文名可搜到后写入队名对照.json，返回官方名。"""
+    """校验英文名能在 ESPN 搜到后写入队名对照.json（保留原 FotMob id）。"""
     cn = str(cn or "").strip()[:24]
     en = str(en or "").strip()[:60]
     if not cn or not en:
         raise ValueError("队名和英文名都不能为空")
-    hit = team_lookup(en)
+    hit = team_lookup(en, _hint_slug(cn))
     if not hit:
-        raise ValueError("FotMob 搜不到「%s」，换个英文写法试试" % en)
+        raise ValueError("ESPN 搜不到「%s」，换个英文写法试试" % en)
+    _, fm_id, _ = _map_parts(cn)
     user = {}
     try:
         with open(MAP_FILE, "r", encoding="utf-8-sig") as f:
@@ -340,393 +787,803 @@ def save_mapping(cn, en):
             user = raw
     except Exception:
         pass
-    user[cn] = hit["name"]
+    user[cn] = "%s|%s|%s" % (hit["name"], fm_id or "", hit["id"])
     dump_map(user)
     return {"cn": cn, "en": hit["name"], "id": hit["id"]}
 
 
-def _map_entry(cn, m=None):
-    """映射表取出 (英文名, FotMob id)。值形如 "Nacional|10214"；
-    不带 | 时 id 为空，仍按名字搜索（老映射完全兼容）。"""
-    m = m if m is not None else load_map()
-    v = m.get(str(cn or "").strip())
-    if not v:
-        return None, None
-    name, _, tid = str(v).partition("|")
-    name, tid = name.strip(), tid.strip()
-    return (name or None), (tid if tid.isdigit() else None)
-
-
-def resolve_team(cn):
-    """中文队名 → FotMob 英文名。映射表优先；没有映射时用中文搜索兜底。
-
-    返回 (en_name, auto)：auto=True 表示是搜索自动识别的，用户应核对。
-    """
-    cn = str(cn or "").strip()
-    if not cn:
-        raise ValueError("球队名不能为空")
-    name, _ = _map_entry(cn)
-    if name:
-        return name, False
-    # 兜底：FotMob 也支持部分中文检索，取第一个正式队
-    try:
-        ts = suggest(cn).get("teams") or []
-    except Exception:
-        ts = []
-    hit = _senior(ts)
-    if hit:
-        return hit["name"], True
-    raise ValueError("队名对照里没有「%s」：请绑定它的 FotMob 英文名（例如 \"Manchester City\"）" % cn)
-
-
 # ---------------------------------------------------------------------
-# 比赛定位与阵容解析
+# 时间 / 摘要解析
 # ---------------------------------------------------------------------
 def _now_utc():
     return time.time()
 
 
 def _match_ts(iso):
-    """'2026-12-12T17:30:00Z'（可带毫秒）→ epoch 秒；解析失败返回 0。"""
+    """ESPN ISO 时间（可无秒、可带毫秒）→ epoch 秒；解析失败返回 0。"""
+    s = str(iso or "").strip()
+    if not s:
+        return 0.0
     try:
-        return (time.mktime(time.strptime(str(iso)[:19], "%Y-%m-%dT%H:%M:%S"))
-                - time.timezone)
+        if s.endswith("Z"):
+            s = s[:-1] + "+00:00"
+        dt = datetime.datetime.fromisoformat(s)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=datetime.timezone.utc)
+        return dt.timestamp()
     except (TypeError, ValueError):
         return 0.0
 
 
-def _walk_first(obj, key, depth=0):
-    """在嵌套 dict/list 里找第一个名为 key 的值。"""
-    if depth > 14:
+def _score_value(s):
+    """ESPN 的比分可能是 dict(displayValue/value) 或字符串 → 整数。"""
+    if isinstance(s, dict):
+        v = s.get("value", s.get("displayValue"))
+        try:
+            return int(v)
+        except (TypeError, ValueError):
+            return None
+    if s is None or s == "":
         return None
-    if isinstance(obj, dict):
-        if key in obj:
-            return obj[key]
-        for v in obj.values():
-            r = _walk_first(v, key, depth + 1)
-            if r is not None:
-                return r
-    elif isinstance(obj, list):
-        for v in obj[:12]:
-            r = _walk_first(v, key, depth + 1)
-            if r is not None:
-                return r
+    try:
+        return int(str(s).strip())
+    except (TypeError, ValueError):
+        return None
+
+
+def _pos_group(abbr, name=""):
+    """ESPN 位置（如 G / CD-L / LB / DM / AM-L / CF-L / F）→ 位置组。"""
+    a = str(abbr or "").strip().upper()
+    n = str(name or "").strip().lower()
+    if a in ("G", "GK") or "goalkeeper" in n or "keeper" in n:
+        return "gk"
+    if a in ("M", "DM", "CDM", "CM", "AM", "LM", "RM") or a.startswith(
+            ("DM", "CDM", "CM", "AM", "LM", "RM")):
+        return "mid"
+    if "midfielder" in n:
+        return "mid"
+    if a in ("D", "SW", "CD", "CB", "LB", "RB", "LWB", "RWB") or a.startswith(
+            ("CD", "CB", "LB", "RB", "LWB", "RWB")):
+        return "def"
+    if "defender" in n or "back" in n:
+        return "def"
+    if a in ("F", "W", "ST", "CF", "LW", "RW", "FW", "SS") or a.startswith(
+            ("CF", "ST", "LW", "RW", "FW", "SS")):
+        return "att"
+    if "forward" in n or "striker" in n or "winger" in n or "attacker" in n:
+        return "att"
+    if a.startswith("M"):
+        return "mid"
+    if a.startswith("D"):
+        return "def"
+    if a.startswith(("F", "W")):
+        return "att"
     return None
 
 
-def team_page(team_id):
-    """球队页 → 全部赛程 + 全队名单（缓存 5 分钟）。
-
-    返回 {"fixtures": [{id, opponent, isHome, ts, date, finished, league}],
-          "squad": {gk: [...], def: [...], mid: [...], att: [...]}}
-    赛程按时间升序。squad 每项：name/rating/value/goals/assists/age/injured。
-    """
-    team_id = str(team_id or "")
-    if not team_id:
-        return {"fixtures": [], "squad": {}}
-    key = "team:" + team_id
-    cached = _cache_get(key)
-    if cached:
-        return cached
-    hit = _disk_get(key, DISK_TTL_TEAM)
-    if hit:                      # 重启服务/内存缓存失效时，先吃盘上缓存
-        _cache_put(key, hit[1])
-        return hit[1]
-    url = "https://www.fotmob.com/teams/%s/overview" % team_id
-    d = _next_data(url)
-    pp = (d.get("props") or {}).get("pageProps") or {}
-    node = (pp.get("fallback") or {}).get("team-" + team_id) or {}
-    if not node:
-        node = _walk_first(pp, "team-" + team_id) or {}
-    # ---- 全部赛程 ----
-    fx = (((node.get("fixtures") or {}).get("allFixtures") or {})
-          .get("fixtures")) or []
-    out = []
-    for x in fx:
-        st = x.get("status") or {}
-        utc = st.get("utcTime") or ""
-        out.append({
-            "id": str(x.get("id") or ""),
-            "opponent": (x.get("opponent") or {}).get("name") or "",
-            "isHome": str((x.get("home") or {}).get("id") or "") == team_id,
-            "ts": _match_ts(utc), "date": utc,
-            "finished": bool(st.get("finished")),
-            "league": (x.get("tournament") or {}).get("name") or "",
-        })
-    out.sort(key=lambda m: m["ts"])
-    # ---- 全队名单：赛季评分 + 伤停 + 身价 ----
-    squad = {"gk": [], "def": [], "mid": [], "att": []}
-    for grp in ((node.get("squad") or {}).get("squad") or []):
-        g = SQUAD_GROUP.get(grp.get("title"))
-        if not g:
+def _parse_summary(d, eid):
+    """ESPN 比赛摘要 → 供情报使用的中性结构。"""
+    header = d.get("header") or {}
+    comps = header.get("competitions") or []
+    comp = comps[0] if comps else {}
+    status = ((comp.get("status") or header.get("status") or {})
+              .get("type") or {})
+    league = (header.get("league") or {}).get("name") or ""
+    date = str(comp.get("date") or header.get("date") or "")
+    competitors = {}
+    for c in comp.get("competitors") or []:
+        side = str(c.get("homeAway") or "").lower()
+        if side not in ("home", "away"):
+            order = str(c.get("order"))
+            side = "home" if order == "0" else ("away" if order == "1" else "")
+        if not side:
             continue
-        for p in grp.get("members") or []:
-            inj = p.get("injury") or {}
-            squad[g].append({
-                "name": p.get("name") or "",
-                "rating": p.get("rating"),
-                "value": p.get("transferValue"),
-                "goals": p.get("goals") or 0,
-                "assists": p.get("assists") or 0,
-                "age": p.get("age"),
-                "injured": bool(p.get("injured")),
-                "injury_ret": inj.get("expectedReturn") or "",
-            })
-    data = {"fixtures": out, "squad": squad}
-    _cache_put(key, data)
-    _disk_put(key, data)
-    return data
-
-
-def find_match(home_en, away_en, home_team=None, away_team=None):
-    """用球队页完整赛程找这对对阵：优先最近的未来场，否则最近的历史场。
-
-    主队赛程里找不到时（杯赛/跨国赛事偶尔只出现在客队页），
-    再用客队赛程找一遍，并翻转主客标记。
-    """
-    hit = home_team or team_lookup(home_en)
-    if not hit:
-        raise ValueError("FotMob 搜不到球队「%s」" % home_en)
-    cands = [m for m in team_page(hit["id"])["fixtures"]
-             if _same(m["opponent"], away_en) and m["id"]]
-    if not cands and (away_team or {}).get("id"):
-        cands = []
-        for m in team_page(away_team["id"])["fixtures"]:
-            if _same(m["opponent"], home_en) and m["id"]:
-                mm = dict(m)
-                mm["isHome"] = not m["isHome"]   # 客队页视角 → 翻转主客
-                cands.append(mm)
-    if not cands:
-        raise ValueError("FotMob 赛程里找不到「%s vs %s」" % (home_en, away_en))
-    now = _now_utc()
-    future = [m for m in cands if not m["finished"] and m["ts"] > now - 3 * 3600]
-    m = future[0] if future else cands[-1]
-    return {
-        "id": m["id"], "home": home_en, "away": away_en,
-        "date": m["date"], "league": m["league"],
-        "isFuture": m["ts"] > now,
-        "homeIsHome": m["isHome"],
+        tm = c.get("team") or {}
+        competitors[side] = {
+            "id": str(tm.get("id") or c.get("id") or ""),
+            "name": str(tm.get("displayName") or tm.get("name") or ""),
+            "score": _score_value(c.get("score")),
+            "winner": bool(c.get("winner")),
+        }
+    # 球场 / 裁判 / 上座
+    gi = d.get("gameInfo") or {}
+    v = gi.get("venue") or comp.get("venue") or {}
+    addr = v.get("address") or {}
+    cap = v.get("capacity")
+    if isinstance(cap, dict):
+        cap = _score_value(cap)
+    att = gi.get("attendance")
+    if att is None:
+        att = comp.get("attendance")
+    if isinstance(att, dict):
+        att = _score_value(att)
+    venue = {
+        "stadium": str(v.get("fullName") or v.get("name") or "").strip(),
+        "city": str(addr.get("city") or v.get("city") or "").strip(),
+        "country": str(addr.get("country") or "").strip(),
+        "capacity": cap,
+        "surface": str(v.get("surface") or "").strip() if isinstance(v.get("surface"), str) else "",
+        "referee": "",
+        "attendance": att,
     }
-
-
-def _info_box_from(content):
-    """从比赛页 content.matchFacts.infoBox 提取球场 / 裁判信息（没有返回 None）。"""
-    ib = ((content.get("matchFacts") or {}).get("infoBox") or {})
-    st = ib.get("Stadium") or {}
-    rf = ib.get("Referee") or {}
-    out = {
-        "stadium": st.get("name") or "", "city": st.get("city") or "",
-        "country": st.get("country") or "", "capacity": st.get("capacity"),
-        "surface": st.get("surface") or "",
-        "referee": str(rf.get("text") or "").strip(),
-        "attendance": ib.get("Attendance"),
-    }
-    return out if (out["stadium"] or out["referee"]) else None
-
-
-def _match_events_from(pp):
-    """从比赛页提取比赛状态与红牌 / 点球事件（赛前模型不包含，仅作提示）。
-
-    FotMob 的 matchFacts.events.events 里：红牌 = type "Card" + card "Red" /
-    "YellowRed"；点球进球 = type "Goal" + goalDescription "Penalty"；
-    射失点球 = type "MissedPenalty"。点球大战（PenaltyShootout）不在这里处理。
-    """
-    gen = pp.get("general") or {}
-    content = pp.get("content") or {}
-    raw = (((content.get("matchFacts") or {}).get("events") or {})
-           .get("events") or [])
+    officials = gi.get("officials") or d.get("officials") or comp.get("officials") or []
+    for o in officials:
+        pos = o.get("position") or {}
+        if str(pos.get("name") or "").strip().lower() == "referee":
+            venue["referee"] = str(o.get("fullName") or o.get("displayName") or "").strip()
+            break
+    # 关键事件：红牌 / 两黄变一红 / 点球进球 / 点球未进（点球大战不处理）
     events = []
-    for e in raw:
-        typ = str(e.get("type") or "")
-        card = str(e.get("card") or "")
-        gd = str(e.get("goalDescription") or "")
-        side = "home" if e.get("isHome") is True else ("away" if e.get("isHome") is False else "")
-        name = str(e.get("nameStr") or (e.get("player") or {}).get("name") or "").strip()
-        minute = e.get("time")
-        if typ == "Card" and "red" in card.lower():
-            label = "两黄变一红" if "yellow" in card.lower() else "红牌"
-            events.append({"time": minute, "kind": "red", "label": label,
-                           "side": side, "player": name})
-        elif typ == "Goal" and "penalty" in gd.lower():
-            events.append({"time": minute, "kind": "pen", "label": "点球进球",
-                           "side": side, "player": name})
-        elif typ == "MissedPenalty":
-            events.append({"time": minute, "kind": "pen_miss", "label": "点球未进",
-                           "side": side, "player": name})
-    events.sort(key=lambda x: (x["time"] if isinstance(x["time"], (int, float)) else 999))
-
-    def cnt(kind, side=None):
-        return sum(1 for x in events if x["kind"] == kind and (side is None or x["side"] == side))
-
-    started = bool(gen.get("started"))
-    finished = bool(gen.get("finished"))
+    for e in d.get("keyEvents") or []:
+        if e.get("shootout"):
+            continue
+        typ = str((e.get("type") or {}).get("type") or "").lower()
+        txt = str(e.get("text") or "")
+        low = (typ + " " + txt).lower()
+        clock = e.get("clock") or {}
+        mm = re.search(r"(\d+)", str(clock.get("displayValue") or ""))
+        minute = int(mm.group(1)) if mm else None
+        if minute is None and clock.get("value") is not None:
+            try:
+                minute = int(float(clock.get("value")) // 60)
+            except (TypeError, ValueError):
+                minute = None
+        try:
+            order = float(clock.get("value"))
+        except (TypeError, ValueError):
+            order = (minute * 60.0) if minute is not None else 9999.0
+        kind = label = ""
+        # 注意先判点球："penalty---scored" 里含子串 "red"（scored）
+        if "penalty" in typ or "penalty" in txt.lower():
+            if "miss" in low or "saved" in low or "save" in low:
+                kind, label = "pen_miss", "点球未进"
+            elif "scor" in low or "goal" in low:
+                kind, label = "pen", "点球进球"
+        elif ("red" in typ or "red card" in low or "yellow-red" in low
+              or "yellowred" in typ or "second-yellow" in typ):
+            is_second = ("second" in low or "yellow-red" in low
+                         or "yellowred" in typ or "second-yellow" in typ)
+            kind, label = "red", ("两黄变一红" if is_second else "红牌")
+        if not kind:
+            continue
+        tid = str((e.get("team") or {}).get("id") or "")
+        player = ""
+        for p in e.get("participants") or []:
+            nm = str((p.get("athlete") or {}).get("displayName") or "").strip()
+            if nm:
+                player = nm
+                break
+        if not player:
+            player = txt.split(" (")[0].strip()
+        events.append({"time": minute, "kind": kind, "label": label,
+                       "teamId": tid, "player": player, "order": order})
+    events.sort(key=lambda x: x.get("order") if x.get("order") is not None else 9999)
+    # 阵容（已赛有首发；未开赛通常为空）
+    rosters = {}
+    for r in d.get("rosters") or []:
+        tm = r.get("team") or {}
+        tid = str(tm.get("id") or "")
+        raw = r.get("roster") or []
+        if not tid or not raw:
+            continue
+        has_flag = any(isinstance(p, dict) and ("starter" in p) for p in raw)
+        players = []
+        for p in raw:
+            if not isinstance(p, dict):
+                continue
+            ath = p.get("athlete") or {}
+            pos = p.get("position") or {}
+            abbr = str(pos.get("abbreviation") or "")
+            pname = str(pos.get("name") or "")
+            grp = _pos_group(abbr, pname)
+            try:
+                fp = int(p.get("formationPlace"))
+            except (TypeError, ValueError):
+                fp = None
+            if has_flag:
+                is_starter = bool(p.get("starter"))
+            else:
+                is_starter = fp is not None and 1 <= fp <= 11
+            players.append({
+                "athlete_id": str(ath.get("id") or ""),
+                "name": str(ath.get("displayName") or ath.get("shortName") or "").strip(),
+                "group": grp or "?",
+                "pos_name": pname, "pos_abbr": abbr,
+                "starter": is_starter,
+                "formationPlace": fp if fp is not None else 99,
+            })
+        players.sort(key=lambda x: (0 if x["starter"] else 1, x["formationPlace"]))
+        rosters[tid] = {
+            "team": str(tm.get("displayName") or ""),
+            "formation": str(r.get("formation") or ""),
+            "starters": [p for p in players if p["starter"]],
+            "players": players,
+        }
+    state = str(status.get("state") or "").lower()
+    completed = bool(status.get("completed"))
     return {
-        "started": started, "finished": finished,
-        "live": started and not finished,
-        "events": events,
-        "counts": {
-            "redHome": cnt("red", "home"), "redAway": cnt("red", "away"),
-            "penHome": cnt("pen", "home"), "penAway": cnt("pen", "away"),
-            "penMissHome": cnt("pen_miss", "home"),
-            "penMissAway": cnt("pen_miss", "away"),
-        },
+        "id": str(eid), "date": date, "league": league,
+        "state": state, "completed": completed,
+        "statusName": str(status.get("name") or ""),
+        "competitors": competitors,
+        "venue": venue if (venue["stadium"] or venue["referee"]) else None,
+        "events": events, "rosters": rosters,
     }
 
 
-def _venue_for(match_id):
-    """球场/裁判信息（随阵容页一起缓存，只读不单独发请求；没有返回 None）。"""
-    key = "ib:" + str(match_id)
-    cached = _cache_get(key)
-    if cached is not None:
-        return cached
-    hit = _disk_get(key, 7 * 24 * 3600)
-    if hit:
-        _cache_put(key, hit[1])
-        return hit[1]
-    return None
-
-
-def _events_for(match_id):
-    """比赛状态与红牌 / 点球事件（随比赛页抓取一起缓存；没有返回 None）。"""
-    key = "ev:" + str(match_id)
-    cached = _cache_get(key)
-    if cached is not None:
-        return cached
-    hit = _disk_get(key, 7 * 24 * 3600)
-    if hit:
-        _cache_put(key, hit[1])
-        return hit[1]
-    return None
-
-
-def fetch_lineup(match_id, force=False):
-    """抓比赛页 → 内嵌 lineup（预计首发 / 伤停名单），缓存 10 分钟。
-
-    force=True 跳过内存/磁盘缓存强制重抓：官方首发公布后点「重新获取」
-    必须能拿到最新阵容，否则会被 2 小时的盘上缓存挡住。
-    抓页面的同时把 infoBox 里的球场/裁判信息、比赛状态与红牌 / 点球
-    事件一并缓存（不影响阵容解析）。
-    """
-    key = "lu:" + str(match_id)
-    if not force:
-        cached = _cache_get(key)
-        if cached:
+def _summary(event_id, refresh=False):
+    """ESPN 比赛摘要（内存 5 分钟 + 磁盘 2 小时；refresh 强制重抓）。"""
+    event_id = str(event_id or "")
+    if not event_id:
+        raise ValueError("比赛 id 不能为空")
+    key = "esum:" + event_id
+    if not refresh:
+        cached = _cache_get(key, 300)
+        if cached is not None:
             return cached
-        if _cache_get("nl:" + str(match_id)):   # 刚抓过且无阵容，别重复抓同一页
-            raise ValueError("这场还没有可用阵容（FotMob 未发布预计首发），"
-                             "一般开赛前几小时才更新")
-        hit = _disk_get(key, DISK_TTL_LU)
-        if hit:                      # 重启服务/内存缓存失效时，先吃盘上缓存
+        hit = _disk_get(key, DISK_TTL_SUMMARY)
+        if hit is not None and hit[1]:
             _cache_put(key, hit[1])
             return hit[1]
-    url = "https://www.fotmob.com/match/%s" % str(match_id)
-    d = _next_data(url)
-    pp = (d.get("props") or {}).get("pageProps") or {}
-    content = pp.get("content") or {}
-    lu = content.get("lineup") or {}
-    # 球场/裁判先于阵容检查缓存：首发还没发布（走 squad 兜底）时场地信息也拿得到
-    ib = _info_box_from(content)
-    if ib:
-        _cache_put("ib:" + str(match_id), ib)
-        _disk_put("ib:" + str(match_id), ib)
-    ev = _match_events_from(pp)
-    _cache_put("ev:" + str(match_id), ev)
-    _disk_put("ev:" + str(match_id), ev)
-    if not (lu.get("homeTeam") or {}).get("starters"):
-        _cache_put("nl:" + str(match_id), True)
-        raise ValueError("这场还没有可用阵容（FotMob 未发布预计首发），"
-                         "一般开赛前几小时才更新")
-    _cache_put(key, lu)
-    _disk_put(key, lu)
-    return lu
+    url = "%s/all/summary?event=%s" % (ESPN_SITE, uparse.quote(event_id))
+    d = _get_json(url, timeout=25)
+    sm = _parse_summary(d, event_id)
+    _cache_put(key, sm)
+    _disk_put(key, sm)
+    return sm
 
 
-def _same(a, b):
-    a = (a or "").strip().lower()
-    b = (b or "").strip().lower()
-    return bool(a and b) and (a == b or a in b or b in a)
+# ---------------------------------------------------------------------
+# 跨赛事赛程（核心 API 分片 + 赛季赛程兜底）与对阵定位
+# ---------------------------------------------------------------------
+def _core_events(team_id, refresh=False):
+    """核心 API 球队跨赛事事件列表（today-400 ~ today+120，按 179 天分片）。"""
+    tid = str(team_id or "").strip()
+    if not tid.isdigit():
+        return []
+    key = "eev:" + tid
+    if not refresh:
+        cached = _cache_get(key, 1800)
+        if cached is not None:
+            return list(cached)
+        hit = _disk_get(key, DISK_TTL_EVENTS)
+        if hit is not None and hit[1] is not None:
+            _cache_put(key, hit[1])
+            return list(hit[1])
+    today = datetime.date.today()
+    start = today - datetime.timedelta(days=400)
+    end = today + datetime.timedelta(days=120)
+    out, seen = [], set()
+    ok = False
+    cur = start
+    while cur <= end:
+        seg_end = min(end, cur + datetime.timedelta(days=178))
+        dates = "%s-%s" % (cur.strftime("%Y%m%d"), seg_end.strftime("%Y%m%d"))
+        url = "%s/teams/%s/events?dates=%s&limit=400" % (ESPN_CORE, tid, dates)
+        try:
+            d = _get_json(url, timeout=25)
+            ok = True
+        except Exception:
+            cur = seg_end + datetime.timedelta(days=1)
+            continue
+        for it in d.get("items") or []:
+            ref = str(it.get("$ref") or "")
+            m = re.search(r"/leagues/([^/]+)/events/(\d+)", ref)
+            if m and m.group(2) not in seen:
+                seen.add(m.group(2))
+                out.append({"id": m.group(2), "league": m.group(1)})
+        cur = seg_end + datetime.timedelta(days=1)
+    if not ok:
+        raise ValueError("ESPN 赛程接口暂时不可用，请稍后重试")
+    _cache_put(key, out)
+    _disk_put(key, out)
+    return list(out)
 
 
-def _block_for(lu, team_en):
-    """从 lineup 里取出某队的阵容块（主客都可能）。"""
-    for side in ("homeTeam", "awayTeam"):
-        b = lu.get(side) or {}
-        if _same(b.get("name"), team_en):
-            return b
-    return None
-
-
-def recent_block(team_en, team_id=None):
-    """兜底：用球队页 squad 组「常规首发 11 人」画像（含当前伤停）。
-
-    比抓已结束比赛页快得多（球队页已缓存），且评分是赛季口径、伤停是当前状态。
-    """
+def _schedule_events(tid, season=None, refresh=False):
+    """ESPN 球队赛季赛程（season 为自然年，缺省为当前赛季）→ [{id,date,completed}]。"""
+    tid = str(tid or "").strip()
+    if not tid.isdigit():
+        return []
+    key = "esch:%s:%s" % (tid, season if season else "cur")
+    if not refresh:
+        cached = _cache_get(key, 1800)
+        if cached is not None:
+            return list(cached)
+        hit = _disk_get(key, DISK_TTL_SCHED)
+        if hit is not None and hit[1] is not None:
+            _cache_put(key, hit[1])
+            return list(hit[1])
+    url = "%s/all/teams/%s/schedule" % (ESPN_SITE, tid)
+    if season:
+        url += "?season=%s" % season
     try:
-        tid = team_id or (team_lookup(team_en) or {}).get("id")
-        if not tid:
-            return None, None
-        data = team_page(tid)
+        d = _get_json(url, timeout=25)
     except Exception:
-        return None, None
-    mem = data.get("squad") or {}
-    starters, absent = [], []
-    for g, n in SQUAD_NEED.items():
-        pool = []
-        for m in mem.get(g) or []:
-            fake = {
-                "name": m["name"], "age": m["age"],
-                "usualPlayingPositionId": POS_ID[g],
-                "marketValue": m["value"],
-                "performance": {"seasonRating": m["rating"],
-                                "seasonGoals": m["goals"],
-                                "seasonAssists": m["assists"]},
-            }
-            if m["injured"]:
-                absent.append({
-                    "name": m["name"], "marketValue": m["value"],
-                    "unavailability": {"type": "injury",
-                                       "expectedReturn": m["injury_ret"]},
-                })
+        return []
+    out = []
+    for ev in d.get("events") or []:
+        eid = str(ev.get("id") or "").strip()
+        if not eid:
+            continue
+        comps = ev.get("competitions") or []
+        comp = comps[0] if comps else {}
+        st = ((ev.get("status") or comp.get("status") or {}).get("type")) or {}
+        name = str(st.get("name") or "").upper()
+        state = str(st.get("state") or "").lower()
+        completed = (bool(st.get("completed")) or state == "post"
+                     or name.startswith("STATUS_FULL_TIME")
+                     or name.startswith("STATUS_FINAL"))
+        out.append({"id": eid,
+                    "date": str(ev.get("date") or comp.get("date") or ""),
+                    "completed": completed})
+    _cache_put(key, out)
+    _disk_put(key, out)
+    return list(out)
+
+
+def _find_event(ht, at, home_en, away_en, refresh=False):
+    """两队共同参加的比赛 → 取最近的未来场（含进行中），否则最近的历史场。"""
+    hid = str((ht or {}).get("id") or "")
+    aid = str((at or {}).get("id") or "")
+    if not hid or not aid:
+        raise ValueError("ESPN 搜不到球队「%s」或「%s」" % (home_en, away_en))
+    with ThreadPoolExecutor(max_workers=2) as ex:
+        fh = ex.submit(_core_events, hid, refresh)
+        fa = ex.submit(_core_events, aid, refresh)
+        ev_h = fh.result()
+        ev_a = fa.result()
+    set_a = {e["id"] for e in ev_a}
+    ids = [e["id"] for e in ev_h if e["id"] in set_a]
+    if not ids:
+        with ThreadPoolExecutor(max_workers=2) as ex:
+            fh = ex.submit(_schedule_events, hid, None, refresh)
+            fa = ex.submit(_schedule_events, aid, None, refresh)
+            try:
+                sch_h = fh.result()
+                sch_a = fa.result()
+            except Exception:
+                sch_h, sch_a = [], []
+        set_a = {e["id"] for e in sch_a}
+        ids = [e["id"] for e in sch_h if e["id"] in set_a]
+    if not ids:
+        raise ValueError("ESPN 赛程里找不到「%s vs %s」" % (home_en, away_en))
+    now = _now_utc()
+    cands = []
+    with ThreadPoolExecutor(max_workers=4) as ex:
+        futs = {ex.submit(_summary, eid, refresh): eid for eid in ids[:10]}
+        for fu, eid in futs.items():
+            try:
+                sm = fu.result()
+            except Exception:
                 continue
-            pool.append(fake)
-        pool.sort(key=lambda p: (_score(p) or 0), reverse=True)
-        starters += pool[:n]
-    if len(starters) < 9:
+            cs = sm.get("competitors") or {}
+            hc = str((cs.get("home") or {}).get("id") or "")
+            ac = str((cs.get("away") or {}).get("id") or "")
+            if {hc, ac} != {hid, aid}:
+                continue
+            cands.append(sm)
+    if not cands:
+        raise ValueError("ESPN 比赛详情获取失败，请稍后重试")
+
+    def _ts(sm):
+        return _match_ts(sm.get("date") or "")
+
+    future = [sm for sm in cands if _ts(sm) > now - 4 * 3600]
+    if future:
+        sm = min(future, key=_ts)
+        is_future = _ts(sm) > now
+    else:
+        sm = max(cands, key=_ts)
+        is_future = False
+    cs = sm.get("competitors") or {}
+    home_is_home = str((cs.get("home") or {}).get("id") or "") == hid
+    return {
+        "id": sm["id"], "home": home_en, "away": away_en,
+        "date": sm.get("date") or "", "league": sm.get("league") or "",
+        "isFuture": is_future, "homeIsHome": home_is_home,
+        "summary": sm,
+    }
+
+
+def find_match(home_en, away_en, home_team=None, away_team=None, refresh=False):
+    """兼容旧签名：按英文名定位这对对阵（不返回摘要大对象）。"""
+    ht = home_team or team_lookup(home_en)
+    at = away_team or team_lookup(away_en)
+    if not ht:
+        raise ValueError("ESPN 搜不到球队「%s」" % home_en)
+    if not at:
+        raise ValueError("ESPN 搜不到球队「%s」" % away_en)
+    m = _find_event(ht, at, home_en, away_en, refresh)
+    return {k: m[k] for k in ("id", "home", "away", "date", "league",
+                               "isFuture", "homeIsHome")}
+
+
+# ---------------------------------------------------------------------
+# 球队名单（赛季数据 + 伤停）与球员能力估算
+# ---------------------------------------------------------------------
+def _est_rating(group, st):
+    """用赛季出场/进球/助攻/扑救等数据估算球员能力分（6.15~7.85）。"""
+    st = st or {}
+    apps = st.get("apps") or 0
+    if apps <= 0:
+        return 6.3
+    r = 6.55 + min(0.20, 0.015 * min(apps, 12))
+    if group == "gk":
+        r += min(0.45, 0.10 * (st.get("saves") or 0) / apps)
+        r -= min(0.25, 0.04 * (st.get("conceded") or 0) / apps)
+    elif group == "def":
+        r += 0.25 * min((st.get("goals") or 0) / apps, 0.3)
+        r += 0.20 * min((st.get("assists") or 0) / apps, 0.3)
+    elif group == "mid":
+        r += 0.55 * min((st.get("goals") or 0) / apps, 0.6)
+        r += 0.45 * min((st.get("assists") or 0) / apps, 0.6)
+    elif group == "att":
+        r += 0.80 * min((st.get("goals") or 0) / apps, 0.9)
+        r += 0.40 * min((st.get("assists") or 0) / apps, 0.6)
+    return round(max(6.15, min(7.85, r)), 2)
+
+
+def _injury_info(inj):
+    """ESPN injuries[] 项 → {type, return}；无伤停信息返回 None。"""
+    if not isinstance(inj, dict):
+        return None
+    tp = inj.get("type")
+    if isinstance(tp, dict):
+        tp = tp.get("name") or tp.get("description") or tp.get("id") or ""
+    low = ("%s %s" % (str(inj.get("status") or ""), str(tp or ""))).lower()
+    if "suspend" in low:
+        typ = "suspension"
+    elif "doubt" in low:
+        typ = "doubtful"
+    elif "ill" in low:
+        typ = "illness"
+    else:
+        typ = "injury"
+    ret = ""
+    for k in ("returnDate", "expectedReturn", "return", "date", "endDate"):
+        v = inj.get(k)
+        if isinstance(v, str) and v.strip():
+            ret = v.strip()[:10]
+            break
+    return {"type": typ, "return": ret}
+
+
+def _roster_rec(a):
+    """ESPN 名单球员 → 内部记录（赛季数据 + 当前伤停 + 估算分）。"""
+    if not isinstance(a, dict):
+        return None
+    ath_id = str(a.get("id") or "").strip()
+    name = str(a.get("displayName") or a.get("shortName") or a.get("fullName") or "").strip()
+    if not name:
+        return None
+    pos = a.get("position") or {}
+    abbr = str(pos.get("abbreviation") or "")
+    pname = str(pos.get("name") or "")
+    group = _pos_group(abbr, pname) or "?"
+    st = {"apps": 0, "goals": 0, "assists": 0, "saves": 0, "conceded": 0,
+          "yellow": 0, "red": 0, "subIns": 0, "shots": 0, "sot": 0}
+    stats = a.get("statistics") or {}
+    splits = stats.get("splits") if isinstance(stats, dict) else None
+    cats = splits.get("categories") if isinstance(splits, dict) else None
+    for cat in cats or []:
+        for s in cat.get("stats") or []:
+            sn = str(s.get("name") or "").strip()
+            try:
+                val = int(float(s.get("value")))
+            except (TypeError, ValueError):
+                continue
+            if sn == "appearances":
+                st["apps"] = val
+            elif sn == "subIns":
+                st["subIns"] = val
+            elif sn == "yellowCards":
+                st["yellow"] = val
+            elif sn == "redCards":
+                st["red"] = val
+            elif sn in ("totalGoals", "goals"):
+                st["goals"] = val
+            elif sn in ("goalAssists", "assists"):
+                st["assists"] = val
+            elif sn == "saves":
+                st["saves"] = val
+            elif sn in ("goalsConceded", "conceded"):
+                st["conceded"] = val
+            elif sn == "totalShots":
+                st["shots"] = val
+            elif sn == "shotsOnTarget":
+                st["sot"] = val
+    inj_list = a.get("injuries") or []
+    if not isinstance(inj_list, list):
+        inj_list = [inj_list] if inj_list else []
+    status = a.get("status")
+    status_type = ""
+    if isinstance(status, dict):
+        status_type = str(status.get("type") or "").lower()
+        if not status_type:
+            status_type = str(status.get("name") or "").lower()
+    elif isinstance(status, str):
+        status_type = status.lower()
+    injured = bool(inj_list)
+    if status_type in {"injured", "injury", "suspended", "suspension", "out",
+                      "day-to-day", "doubtful"}:
+        injured = True
+    injury = _injury_info(inj_list[0]) if inj_list else None
+    if injured and not injury:
+        injury = {"type": "suspension" if "suspend" in status_type else "injury",
+                 "return": ""}
+    return {
+        "id": ath_id, "name": name, "age": a.get("age"),
+        "group": group, "pos_name": pname, "pos_abbr": abbr,
+        "jersey": a.get("jersey"),
+        "injured": injured,
+        "injury": injury if injured else {"type": "", "return": ""},
+        "stats": st,
+        "estRating": _est_rating(group, st),
+    }
+
+
+def _team_roster(info, refresh=False):
+    """ESPN 球队名单 → {athlete_id: rec}（内存 5 分钟 + 磁盘 6 小时）。"""
+    tid = str((info or {}).get("id") or "").strip()
+    if not tid or not tid.isdigit():
+        return {}
+    key = "ero:" + tid
+    if not refresh:
+        cached = _cache_get(key, 300)
+        if cached is not None:
+            return cached
+        hit = _disk_get(key, DISK_TTL_ROSTER)
+        if hit is not None and isinstance(hit[1], dict):
+            _cache_put(key, hit[1])
+            return hit[1]
+    slugs = list((info or {}).get("slugs") or []) or ["all"]
+    out = {}
+    ok = False
+    for slug in slugs:
+        url = "%s/%s/teams/%s/roster" % (ESPN_SITE, slug, tid)
+        try:
+            d = _get_json(url, timeout=25)
+            ok = True
+        except Exception:
+            continue
+        for a in d.get("athletes") or []:
+            rec = _roster_rec(a)
+            if rec and rec.get("id"):
+                out[rec["id"]] = rec
+        if out:
+            break
+    if ok:
+        _cache_put(key, out)
+        _disk_put(key, out)
+    return out
+
+
+def _rec_score(rec):
+    """名单球员能力分 → (分数, 依据)。优先赛季评分（一般没有），其次估算。"""
+    if not rec:
         return None, None
-    return ({"name": team_en, "formation": "常规首发",
-             "starters": starters, "unavailable": absent}, None)
+    try:
+        r = float(rec.get("seasonRating"))
+        if 3.0 < r <= 10.0:
+            return r, "rating"
+    except (TypeError, ValueError):
+        pass
+    try:
+        r = float(rec.get("estRating"))
+        if 5.0 < r <= 9.5:
+            return r, "stats"
+    except (TypeError, ValueError):
+        pass
+    return None, None
+
+
+def _starter_from_rec(rec):
+    score, basis = _rec_score(rec)
+    st = rec.get("stats") or {}
+    return {
+        "name": rec.get("name") or "",
+        "group": rec.get("group") or "?",
+        "pos": POS_LABEL.get(rec.get("group"), "?"),
+        "score": score, "basis": basis,
+        "goals": st.get("goals") or 0,
+        "assists": st.get("assists") or 0,
+        "age": rec.get("age"),
+    }
+
+
+def _starter_entry(p, roster_map):
+    """比赛摘要里的首发 → 内部首发（关联当前名单数据）。"""
+    rid = str(p.get("athlete_id") or "")
+    rec = roster_map.get(rid) if rid else None
+    if rec is None:
+        nm = str(p.get("name") or "").strip().lower()
+        if nm:
+            for r in roster_map.values():
+                if str(r.get("name") or "").strip().lower() == nm:
+                    rec = r
+                    break
+    if rec is not None:
+        out = _starter_from_rec(rec)
+        g = p.get("group")
+        if g and g != "?":
+            out["group"] = g
+            out["pos"] = POS_LABEL.get(g, out.get("pos") or "?")
+        return out
+    g = p.get("group") or "?"
+    return {
+        "name": p.get("name") or "",
+        "group": g, "pos": POS_LABEL.get(g, "?"),
+        "score": _est_rating(g if g in POS_LABEL else None, {}),
+        "basis": "stats",
+        "goals": 0, "assists": 0, "age": None,
+    }
+
+
+def _unavailable_from_roster(roster_map):
+    out = []
+    for rec in (roster_map or {}).values():
+        if not rec.get("injured"):
+            continue
+        score, _ = _rec_score(rec)
+        inj = rec.get("injury") or {}
+        out.append({
+            "name": rec.get("name") or "",
+            "type": inj.get("type") or "injury",
+            "return": inj.get("return") or "",
+            "score": score,
+        })
+    out.sort(key=lambda x: x.get("score") or 0, reverse=True)
+    return out
+
+
+def _pick_replacement(roster_map, group, used_ids, inj_ids):
+    best, best_sc = None, -1.0
+    for rec in (roster_map or {}).values():
+        if rec.get("group") != group:
+            continue
+        rid = str(rec.get("id") or "")
+        if rec.get("injured") or rid in used_ids or rid in inj_ids:
+            continue
+        sc, _ = _rec_score(rec)
+        if sc is not None and sc > best_sc:
+            best_sc = sc
+            best = rec
+    return best
+
+
+def _block_from_summary(sm, team_info, roster_map):
+    """已赛/已公布首发的比赛摘要 → 首发块；不足 9 人返回 None。
+
+    上场首发若现在处于伤停名单，尽量用同位置组能力分最高的替补替换
+    （找不到替补则保留原人，由伤停损失去体现影响）。
+    """
+    tid = str((team_info or {}).get("id") or "")
+    rb = ((sm or {}).get("rosters") or {}).get(tid)
+    if not rb:
+        return None
+    raw_starters = rb.get("starters") or []
+    if len(raw_starters) < 9:
+        return None
+    inj_ids = {rid for rid, rec in (roster_map or {}).items() if rec.get("injured")}
+    used = set()
+    starters = []
+    for p in raw_starters:
+        rid = str(p.get("athlete_id") or "")
+        if rid and rid in inj_ids:
+            rep = _pick_replacement(roster_map or {}, p.get("group"),
+                                    used | inj_ids, inj_ids)
+            if rep is not None:
+                starters.append(_starter_from_rec(rep))
+                used.add(str(rep.get("id") or ""))
+                continue
+        starters.append(_starter_entry(p, roster_map or {}))
+        if rid:
+            used.add(rid)
+    if len(starters) < 9:
+        return None
+    starters = starters[:11]
+    ages = [s.get("age") for s in starters
+            if isinstance(s.get("age"), (int, float)) and s.get("age")]
+    return {
+        "name": (team_info or {}).get("name") or "",
+        "formation": rb.get("formation") or "",
+        "starters": starters,
+        "unavailable": _unavailable_from_roster(roster_map or {}),
+        "averageStarterAge": round(sum(ages) / len(ages), 1) if ages else None,
+    }
+
+
+def _block_from_roster(team_info, roster_map):
+    """按当前名单 1-4-4-2 取能力分最高的未伤球员；不足 9 人返回 None。"""
+    if not roster_map:
+        return None
+    by_group = {}
+    for rec in roster_map.values():
+        if rec.get("injured"):
+            continue
+        by_group.setdefault(rec.get("group") or "?", []).append(rec)
+    starters = []
+    for g, need in SQUAD_NEED.items():
+        pool = []
+        for rec in by_group.get(g) or []:
+            sc, _ = _rec_score(rec)
+            if sc is None:
+                sc = rec.get("estRating") or 6.3
+            pool.append((sc, rec))
+        pool.sort(key=lambda x: x[0], reverse=True)
+        for _sc, rec in pool[:need]:
+            starters.append(_starter_from_rec(rec))
+    if len(starters) < 9:
+        return None
+    ages = [s.get("age") for s in starters
+            if isinstance(s.get("age"), (int, float)) and s.get("age")]
+    return {
+        "name": (team_info or {}).get("name") or "",
+        "formation": "常规首发",
+        "starters": starters,
+        "unavailable": _unavailable_from_roster(roster_map),
+        "averageStarterAge": round(sum(ages) / len(ages), 1) if ages else None,
+    }
+
+
+def _recent_block(team_info, refresh=False):
+    """常规首发兜底：优先取最近 2 场已赛比赛的真实首发，否则按名单估算。"""
+    tid = str((team_info or {}).get("id") or "").strip()
+    if not tid or not tid.isdigit():
+        return None
+    key = "erec:" + tid
+    if not refresh:
+        cached = _cache_get(key, 1800)
+        if cached is not None:
+            return cached
+        hit = _disk_get(key, DISK_TTL_SCHED)
+        if hit is not None and hit[1]:
+            _cache_put(key, hit[1])
+            return hit[1]
+    try:
+        roster_map = _team_roster(team_info, refresh)
+    except Exception:
+        roster_map = {}
+    try:
+        evs = _schedule_events(tid, None, refresh)
+    except Exception:
+        evs = []
+    done = [e for e in evs if e.get("completed")]
+    if not done:
+        try:
+            evs = _schedule_events(tid, datetime.date.today().year - 1, refresh)
+        except Exception:
+            evs = []
+        done = [e for e in evs if e.get("completed")]
+    done.sort(key=lambda x: _match_ts(x.get("date") or ""), reverse=True)
+    block = None
+    if done:
+        with ThreadPoolExecutor(max_workers=2) as ex:
+            futs = [ex.submit(_summary, ev["id"], False) for ev in done[:2]]
+            for fu in futs:
+                try:
+                    sm = fu.result()
+                except Exception:
+                    continue
+                b = _block_from_summary(sm, team_info, roster_map)
+                if b:
+                    block = b
+                    break
+    if not block:
+        block = _block_from_roster(team_info, roster_map)
+    if not block:
+        return None
+    if not block.get("formation"):
+        block["formation"] = "常规首发"
+    _cache_put(key, block)
+    _disk_put(key, block)
+    return block
 
 
 # ---------------------------------------------------------------------
 # 对位评分与修正系数
 # ---------------------------------------------------------------------
-def _rating(p):
-    """球员赛季评分（只在预计首发/官方首发页面里有）；无效返回 None。"""
-    try:
-        r = float((p.get("performance") or {}).get("seasonRating"))
-    except (TypeError, ValueError):
-        return None
-    return r if 3.0 < r <= 10.0 else None
-
-
-def _score(p):
-    """球员能力分：优先赛季评分；没有时用身价对数折算。
-
-    已结束比赛的页面只有「本场评分」（波动太大，不可用作基线），
-    但 marketValue 两边都有，与球员水平强相关，适合做稳定兜底。
-    """
-    r = _rating(p)
-    if r is not None:
-        return r
-    try:
-        mv = float(p.get("marketValue") or 0)
-    except (TypeError, ValueError):
-        return None
-    if mv < 1e5:
-        return None
-    return max(5.8, min(7.8, 1.35 + 0.72 * math.log10(mv)))
-
-
 def _avg(v):
     return (sum(v) / len(v)) if v else None
 
@@ -734,48 +1591,48 @@ def _avg(v):
 def _profile(block):
     """单队阵容概况：分组均分、弱环、伤停损失、关键球员。
 
-    basis = "rating"：用赛季评分；"value"：评分缺失时用身价折算的估算分。
+    basis = "rating"：用赛季评分；"stats"：ESPN 无球员评分，用出场/进球/
+    助攻/扑救等赛季数据估算；"value"：数据不足的兜底。
     """
     groups = {"gk": [], "def": [], "mid": [], "att": []}
     starters = []
     weak = 0
     n_rating = 0
+    n_est = 0
     for p in block.get("starters") or []:
-        g = POS_GROUP.get(p.get("usualPlayingPositionId"))
-        r = _rating(p)
-        s = _score(p)
-        perf = p.get("performance") or {}
-        if r is not None:
+        g = p.get("group")
+        s = p.get("score")
+        b = p.get("basis")
+        if b == "rating":
             n_rating += 1
+        elif b == "stats":
+            n_est += 1
         if s is None or s < 6.6:
             weak += 1
-        if g and s is not None:
+        if g in groups and s is not None:
             groups[g].append(s)
         starters.append({
             "name": p.get("name") or "", "group": g or "?",
             "pos": POS_LABEL.get(g, "?"), "rating": s,
-            "goals": perf.get("seasonGoals", 0),
-            "assists": perf.get("seasonAssists", 0),
+            "goals": p.get("goals") or 0,
+            "assists": p.get("assists") or 0,
             "age": p.get("age"),
         })
-    basis = "rating" if n_rating >= 8 else "value"
+    basis = "rating" if n_rating >= 8 else ("stats" if n_est >= 8 else "value")
     avg = {g: _avg(v) for g, v in groups.items()}
     all_rated = [r for g in groups.values() for r in g]
-    # 攻防两端的代表分：锋线权重更高
     attack = None
     if avg["att"] is not None or avg["mid"] is not None:
         attack = (2 * (avg["att"] or avg["mid"]) + (avg["mid"] or avg["att"])) / 3
     defense = None
     if avg["def"] is not None or avg["gk"] is not None:
         defense = (2 * (avg["def"] or avg["gk"]) + (avg["gk"] or avg["def"])) / 3
-    # 伤停：只有能力分高于基准的球员计入损失，单队上限 5%
     loss = 0.0
     absent = []
     for p in block.get("unavailable") or []:
-        s = _score(p)
-        un = p.get("unavailability") or {}
-        item = {"name": p.get("name") or "", "type": un.get("type") or "",
-                "return": un.get("expectedReturn") or "", "rating": s}
+        s = p.get("score")
+        item = {"name": p.get("name") or "", "type": p.get("type") or "",
+                "return": p.get("return") or "", "rating": s}
         if s is not None and s > MISS_BASE:
             loss += (s - MISS_BASE) * MISS_K
             item["key"] = True
@@ -792,7 +1649,7 @@ def _profile(block):
         "absent": absent, "starters": starters,
         "top": top,
         "age": block.get("averageStarterAge"),
-        "value": block.get("totalStarterMarketValue"),
+        "value": None,
     }
 
 
@@ -806,7 +1663,7 @@ def _advice(home, away):
 
     主队进球 λ = homeAttAdj × awayDefAdj，因此两个系数各承担
     一半的「主队进攻 vs 客队防守」对位差，避免平方放大。
-    兜底画像（basis=value）信息量弱，幅度乘 0.75。
+    非真实评分（估算 stats / 兜底 value）信息量弱，幅度乘 0.75。
     """
     scale = 1.0 if (home["basis"] == "rating" and away["basis"] == "rating") else 0.75
     edges = {}
@@ -828,71 +1685,114 @@ def _advice(home, away):
     }
 
 
+def _events_view(sm, home_tid, away_tid):
+    """比赛状态与红牌 / 点球事件（赛前模型不包含，仅作提醒）。"""
+    sm = sm or {}
+    state = str(sm.get("state") or "").lower()
+    completed = bool(sm.get("completed"))
+    started = state in ("in", "post") or completed
+    finished = completed or state == "post"
+    hid, aid = str(home_tid), str(away_tid)
+    events = []
+    for e in sm.get("events") or []:
+        tid = str(e.get("teamId") or "")
+        side = "home" if tid == hid else ("away" if tid == aid else "")
+        events.append({
+            "time": e.get("time"), "kind": e.get("kind"),
+            "label": e.get("label"), "side": side,
+            "player": e.get("player") or "",
+        })
+
+    def cnt(kind, side=None):
+        return sum(1 for x in events
+                   if x["kind"] == kind and (side is None or x["side"] == side))
+
+    return {
+        "started": started, "finished": finished,
+        "live": started and not finished,
+        "events": events,
+        "counts": {
+            "redHome": cnt("red", "home"), "redAway": cnt("red", "away"),
+            "penHome": cnt("pen", "home"), "penAway": cnt("pen", "away"),
+            "penMissHome": cnt("pen_miss", "home"),
+            "penMissAway": cnt("pen_miss", "away"),
+        },
+    }
+
+
+def _safe_result(fu, default=None):
+    try:
+        r = fu.result()
+        return default if r is None else r
+    except Exception:
+        return default
+
+
 def _intel_build(home_cn, away_cn, refresh=False):
-    """抓取并组装一份完整情报（无缓存逻辑）；refresh=True 强制重抓阵容页。"""
+    """抓取并组装一份完整情报（无缓存逻辑）；refresh=True 强制重抓。"""
     home_en, auto_h = resolve_team(home_cn)
     away_en, auto_a = resolve_team(away_cn)
-    # 映射里固定了 FotMob id 的队直接短路搜索（同名队歧义时也靠它）
-    _, home_tid = _map_entry(home_cn)
-    _, away_tid = _map_entry(away_cn)
-
-    def lookup_by(en, tid):
-        if tid:
-            return {"id": str(tid), "name": en}
-        return team_lookup(en)
-
-    # 两队搜索并行：映射表命中时省掉两次网络往返
     with ThreadPoolExecutor(max_workers=2) as ex:
-        th = ex.submit(lookup_by, home_en, home_tid)
-        ta = ex.submit(lookup_by, away_en, away_tid)
-        ht = th.result()
-        at = ta.result()
-    # 两队球队页并行预取：后面找赛程和 squad 兜底都要用，冷启动能省一整个页面等待
-    with ThreadPoolExecutor(max_workers=2) as ex:
-        fh = ex.submit(team_page, (ht or {}).get("id") or "")
-        fa = ex.submit(team_page, (at or {}).get("id") or "")
-        fh.result()
-        fa.result()
-    match = find_match(home_en, away_en, ht, at)
-    # 开赛前后 4 小时内强制刷新比赛页：拿最新阵容，也拿红牌 / 点球事件
+        fh = ex.submit(_team_info, home_cn, home_en)
+        fa = ex.submit(_team_info, away_cn, away_en)
+        ht = fh.result()
+        at = fa.result()
+    # 并行预取：名单、跨赛事赛程（_find_event 会直接吃缓存）
+    with ThreadPoolExecutor(max_workers=4) as ex:
+        f_hr = ex.submit(_team_roster, ht, refresh)
+        f_ar = ex.submit(_team_roster, at, refresh)
+        f_he = ex.submit(_core_events, ht["id"], refresh)
+        f_ae = ex.submit(_core_events, at["id"], refresh)
+        h_roster = _safe_result(f_hr, {}) or {}
+        a_roster = _safe_result(f_ar, {}) or {}
+        _safe_result(f_he)
+        _safe_result(f_ae)
+    ev = _find_event(ht, at, home_en, away_en, refresh)
+    eid = ev["id"]
+    sm = ev["summary"]
+    # 开赛前后 4 小时内刷一次摘要：拿最新首发（官方公布后）与红牌 / 点球事件
     now = _now_utc()
-    ts = _match_ts(match.get("date") or "")
+    ts = _match_ts(sm.get("date") or ev.get("date") or "")
     live_window = bool(ts) and (ts - 15 * 60 <= now <= ts + 4 * 3600)
-    fallback = None
-    try:
-        lu = fetch_lineup(match["id"], force=refresh or live_window)
-        home_block = _block_for(lu, home_en)
-        away_block = _block_for(lu, away_en)
-        if not home_block or not away_block:
-            raise ValueError("阵容与对阵不匹配")
-        lineup_type = lu.get("lineupType") or ""
-    except ValueError:
-        # 本场阵容未发布：用球队页 squad 组「常规首发」画像兜底（球队页已缓存）
+    if live_window and not refresh:
+        try:
+            sm = _summary(eid, True)
+            ev["summary"] = sm
+        except Exception:
+            pass
+    home_block = _block_from_summary(sm, ht, h_roster)
+    away_block = _block_from_summary(sm, at, a_roster)
+    if home_block and away_block:
+        lineup_type = "standard"
+        fallback = None
+    else:
         with ThreadPoolExecutor(max_workers=2) as ex:
-            fh = ex.submit(recent_block, home_en, (ht or {}).get("id"))
-            fa = ex.submit(recent_block, away_en, (at or {}).get("id"))
-            home_block, _ = fh.result()
-            away_block, _ = fa.result()
+            fhb = ex.submit(_recent_block, ht, refresh) if home_block is None else None
+            fab = ex.submit(_recent_block, at, refresh) if away_block is None else None
+            if fhb is not None:
+                home_block = _safe_result(fhb)
+            if fab is not None:
+                away_block = _safe_result(fab)
         if not home_block or not away_block:
-            raise ValueError("本场预计首发未发布（一般赛前 1~2 天更新），"
-                             "球队阵容页也没取到可用球员")
+            raise ValueError("本场预计首发未发布（一般赛前 1～2 天更新），"
+                             "最近比赛与球队名单也没取到可用球员")
         lineup_type = "squad"
         fallback = {"home": "", "away": ""}
-
     hp = _profile(home_block)
     ap = _profile(away_block)
     adv = _advice(hp, ap)
     return {
         "suggest": adv,
         "match": {
-            "id": match["id"], "home": match.get("home"), "away": match.get("away"),
-            "date": match.get("date"), "league": match.get("league"),
-            "isFuture": match.get("isFuture"),
+            "id": eid, "home": home_en, "away": away_en,
+            "date": ev.get("date") or sm.get("date") or "",
+            "league": ev.get("league") or sm.get("league") or "",
+            "isFuture": ev.get("isFuture"),
             "lineupType": lineup_type, "fallback": fallback,
         },
         "home": hp, "away": ap,
-        "venue": _venue_for(match["id"]),
-        "events": _events_for(match["id"]),
+        "venue": sm.get("venue") or None,
+        "events": _events_view(sm, ht["id"], at["id"]),
         "mapped": {
             "home": {"cn": home_cn, "en": home_en, "auto": auto_h},
             "away": {"cn": away_cn, "en": away_en, "auto": auto_a},
@@ -903,9 +1803,9 @@ def _intel_build(home_cn, away_cn, refresh=False):
 def intel(home_cn, away_cn, refresh=False):
     """主入口：赛前情报 + 对位评分 + 建议系数。
 
-    内存缓存 5 分钟；refresh=True 强制绕过缓存重抓（含阵容页 2 小时盘上
-    缓存，确保「重新获取」能拿到最新发布的官方首发）。实时抓取失败时
-    回退 数据/情报缓存 里的最近整份结果，并在 cache.stale 标注。
+    内存缓存 5 分钟；refresh=True 强制绕过缓存重抓（含磁盘缓存，确保
+    「重新获取」能拿到最新发布的官方首发）。实时抓取失败时回退
+    数据/情报缓存 里的最近整份结果，并在 cache.stale 标注。
     """
     home_cn = str(home_cn or "").strip()
     away_cn = str(away_cn or "").strip()
@@ -927,7 +1827,7 @@ def intel(home_cn, away_cn, refresh=False):
             "stale": True,
             "cachedAt": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(hit[0])),
         }
-        _cache_put(key, data)      # 5 分钟内不重复打 FotMob
+        _cache_put(key, data)      # 5 分钟内不重复打 ESPN
         return data
     data["cache"] = {
         "stale": False,
