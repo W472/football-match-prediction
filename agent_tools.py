@@ -126,6 +126,17 @@ _TOOL_DEFS = [
      "查看系统数据概览：比分数据库规模与时间范围、数据集列表、对阵表场次、球员榜更新时间、"
      "市场专家/AI 融合层训练状态，以及系统提供哪些能力。",
      {"type": "object", "properties": {}}),
+    ("search_knowledge_base",
+     "检索本地足球知识库（RAG）：模型原理、概率/公平赔率/抽水口径、联赛强度与跨联赛修正、"
+     "市场专家与 AI 融合层、赛前情报与数据操作说明、系统使用说明与常见问题。"
+     "返回带来源标题与小节的片段；回答方法论、概念或使用问题时可先用本工具检索，"
+     "并在结论后用 [来源: 文档标题] 标注引用。实时比赛数据仍需调用 analyze_match 等工具。",
+     {"type": "object",
+      "properties": {
+          "query": {"type": "string", "description": "要检索的问题或关键词"},
+          "top_k": {"type": "integer", "description": "返回片段数（默认 4，1~8）"},
+      },
+      "required": ["query"]}),
 ]
 
 
@@ -657,6 +668,32 @@ def t_get_leagues(args):
     }
 
 
+def t_search_knowledge_base(args):
+    import knowledge_base
+    q = str(args.get("query") or "").strip()
+    if not q:
+        raise ValueError("缺少检索关键词（query）")
+    k = int(_clamp(args.get("top_k"), 4, 1, 8))
+    hits = knowledge_base.search(q, top_k=k)
+    out = []
+    for h in hits:
+        out.append({
+            "title": h.get("title"),
+            "heading": h.get("heading"),
+            "score": h.get("score"),
+            "snippet": h.get("snippet"),
+            "ref": "[来源: %s]" % (h.get("title") or "知识库"),
+        })
+    return {
+        "query": q,
+        "count": len(out),
+        "hits": out,
+        "note": ("以上为本地知识库检索结果（用于概念/口径/用法说明）；实时比分、概率、"
+                 "积分榜与伤停仍以 analyze_match / get_standings / get_match_intel 等工具为准。"
+                 if out else "知识库里没有找到相关内容；可以换个关键词，或如实说明资料不足。"),
+    }
+
+
 def t_get_data_overview(args):
     ws = _ws()
     ds = _dataset(ws)
@@ -680,6 +717,11 @@ def t_get_data_overview(args):
         est = ws.experts_status()
     except Exception:
         est = None
+    try:
+        import knowledge_base
+        kb_st = knowledge_base.status(light=True)
+    except Exception:
+        kb_st = None
     return {
         "database": {"name": info.get("name"), "file": info.get("file"),
                      "matches": info.get("matches"), "teams": info.get("teams"),
@@ -694,9 +736,12 @@ def t_get_data_overview(args):
                     if isinstance(est, dict) else None),
         "tools": ["analyze_match", "get_team", "compare_teams", "get_match_intel",
                   "search_teams", "list_fixtures", "get_standings",
-                  "get_player_stats", "get_leagues", "get_data_overview"],
+                  "get_player_stats", "get_leagues", "get_data_overview",
+                  "search_knowledge_base"],
+        "knowledgeBase": kb_st,
         "note": "数据库是唯一比分仓库 数据/球队数据库.csv；对阵表是用户手动录入；"
-                "球员榜每日自动更新；AI 助手通过 function calling 调用上述工具取真实数据。",
+                "球员榜每日自动更新；AI 助手通过 function calling 调用上述工具取真实数据，"
+                "知识库用于模型口径与系统说明检索。",
     }
 
 
@@ -711,6 +756,7 @@ _REGISTRY = {
     "get_player_stats": t_get_player_stats,
     "get_leagues": t_get_leagues,
     "get_data_overview": t_get_data_overview,
+    "search_knowledge_base": t_search_knowledge_base,
 }
 
 

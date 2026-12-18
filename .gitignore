@@ -14,5 +14,6 @@ Thumbs.db
 数据/情报缓存/
 数据/回收站/
 数据/大模型配置.json
+数据/RAG索引.json
 *.bak-*
 *.log

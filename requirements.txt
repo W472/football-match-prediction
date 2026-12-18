@@ -1,0 +1,13 @@
+# 核心功能（Dixon-Coles 模型 / 网页服务 / 知识库 BM25 检索 / 大模型工具循环 / 爬虫）
+# 仅依赖 Python 3.9+ 标准库，无需安装任何第三方包即可运行。
+#
+# 以下是「AI 编排层」的可选依赖：LangGraph 工作流 + AutoGen 审校智能体。
+# 未安装时系统自动回退到标准库顺序流程（RAG 知识库与 Agent 工具循环仍然可用）；
+# 也可只装其中一部分，在页面「模型配置 → 编排引擎」里选择可用模式。
+#
+# 安装：python -m pip install -r requirements.txt
+langgraph>=1.0
+autogen-agentchat>=0.7
+autogen-ext[openai]>=0.7
+openai>=1.0
+tiktoken>=0.7

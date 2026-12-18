@@ -46,6 +46,8 @@ import player_stats
 import team_logos
 import llm_agent
 import agent_tools
+import knowledge_base
+import agent_graph
 
 WEB_DIR = os.path.join(BASE_DIR, "web")
 UPLOAD_DIR = os.path.join(BASE_DIR, "数据")
@@ -3014,7 +3016,7 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def _ai_chat(self, req):
-        """AI 助手对话：默认 NDJSON 流式（事件逐行推送），stream=False 走同步 JSON。"""
+        """AI 助手对话：LangGraph/AutoGen/RAG 编排，默认 NDJSON 流式，stream=False 走同步 JSON。"""
         messages = req.get("messages")
         if not isinstance(messages, list) or not messages:
             raise ValueError("缺少对话内容（messages）")
@@ -3022,9 +3024,11 @@ class Handler(BaseHTTPRequestHandler):
         llm_agent.ensure_ready(cfg)      # 未配置时抛 LLMError(ValueError) → 400
         tool_specs, registry = agent_tools.build_tools()
         context = req.get("context") if isinstance(req.get("context"), dict) else {}
+        engine = req.get("engine") if req.get("engine") else None
         if req.get("stream") is False:
-            self.send_json(llm_agent.run_agent(
-                messages, tool_specs, registry, config=cfg, context=context))
+            self.send_json(agent_graph.run_chat(
+                messages, tool_specs, registry, config=cfg, context=context,
+                engine=engine))
             return
 
         # HTTP/1.0 无 Content-Length：靠 Connection: close 告知客户端流结束
@@ -3048,8 +3052,9 @@ class Handler(BaseHTTPRequestHandler):
                 closed[0] = True
 
         try:
-            llm_agent.run_agent(messages, tool_specs, registry,
-                                on_event=write_ev, config=cfg, context=context)
+            agent_graph.run_chat(messages, tool_specs, registry,
+                                 on_event=write_ev, config=cfg, context=context,
+                                 engine=engine)
         except llm_agent.LLMError as e:
             write_ev({"type": "error", "error": str(e)})
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
@@ -3124,7 +3129,37 @@ class Handler(BaseHTTPRequestHandler):
                                 "status": player_stats.status()})
                 return
             if path == "/api/ai/config":
-                self.send_json(llm_agent.public_config())
+                cfg_view = llm_agent.public_config()
+                cfg_view["stack"] = agent_graph.stack_status()
+                self.send_json(cfg_view)
+                return
+            if path == "/api/ai/status":
+                self.send_json(agent_graph.stack_status())
+                return
+            if path == "/api/kb/status":
+                self.send_json(knowledge_base.status())
+                return
+            if path == "/api/kb/docs":
+                self.send_json({"docs": knowledge_base.list_docs(),
+                                "status": knowledge_base.status(light=True)})
+                return
+            if path == "/api/kb/doc":
+                qs = parse_qs(urlparse(self.path).query)
+                doc_id = (qs.get("id") or [""])[0]
+                self.send_json(knowledge_base.get_doc(doc_id))
+                return
+            if path == "/api/kb/search":
+                qs = parse_qs(urlparse(self.path).query)
+                q = (qs.get("q") or [""])[0]
+                try:
+                    k = int((qs.get("k") or ["5"])[0])
+                except ValueError:
+                    k = 5
+                hits = knowledge_base.search(q, top_k=k) if q.strip() else []
+                out = [{"id": h["id"], "doc": h["doc"], "title": h["title"],
+                        "heading": h["heading"], "score": h["score"],
+                        "snippet": h["snippet"]} for h in hits]
+                self.send_json({"query": q, "count": len(out), "hits": out})
                 return
             if path == "/api/logos":
                 # 队徽：已解析的 中文队名→FotMob id；缺失的触发后台增量解析
@@ -3156,6 +3191,8 @@ class Handler(BaseHTTPRequestHandler):
             self.serve_static(path)
         except (BrokenPipeError, ConnectionResetError):
             pass
+        except ValueError as e:
+            self.send_error_json(e, 400)
         except Exception as e:
             traceback.print_exc()
             self.send_error_json(e, 500)
@@ -3168,9 +3205,22 @@ class Handler(BaseHTTPRequestHandler):
                 self._ai_chat(req)
                 return
             if path == "/api/ai/config":
-                self.send_json(llm_agent.save_config(req))
+                saved = llm_agent.save_config(req)
+                saved["stack"] = agent_graph.stack_status()
+                self.send_json(saved)
             elif path == "/api/ai/test":
                 self.send_json(llm_agent.test_connection(req))
+            elif path == "/api/kb/add":
+                out = knowledge_base.upsert_doc(req.get("title"), req.get("content"),
+                                                doc_id=req.get("id"))
+                out["status"] = knowledge_base.status(light=True)
+                self.send_json(out)
+            elif path == "/api/kb/delete":
+                out = knowledge_base.delete_doc(req.get("id"))
+                out["status"] = knowledge_base.status(light=True)
+                self.send_json(out)
+            elif path == "/api/kb/rebuild":
+                self.send_json(knowledge_base.rebuild())
             elif path == "/api/analyze":
                 self.send_json(analyze(req))
             elif path == "/api/backtest":
@@ -3249,6 +3299,11 @@ def main():
         pass
 
     ensure_db()                      # 首次启动：旧数据源合并成唯一数据库
+    try:                             # 知识库：后台预热 RAG 索引（不阻塞启动）
+        threading.Thread(target=lambda: knowledge_base.status(light=True),
+                         daemon=True).start()
+    except Exception:
+        pass
     player_stats.start_scheduler()   # 球员榜：每天 00:05 自动爬取，启动时缺数据就补抓
     try:                             # 队徽：启动后台补全缺失的 FotMob id（不阻塞启动）
         ds0 = load_dataset(DB_FILE)

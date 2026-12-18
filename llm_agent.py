@@ -49,14 +49,23 @@ PRESETS = [
 ]
 _PRESET_MAP = {p["id"]: p for p in PRESETS}
 
-DEFAULT_SYSTEM_PROMPT = """你是「足球分析终端」里的中文足球数据分析助手，背后有一套本地 Dixon-Coles 双泊松比分模型、市场专家校准层与 ESPN 赛前情报。
+DEFAULT_SYSTEM_PROMPT = """你是「足球分析终端」里的中文足球数据分析助手，背后有一套本地 Dixon-Coles 双泊松比分模型、市场专家校准层、ESPN 赛前情报与本地 RAG 知识库。
 
 工作原则：
 1. 必须先调用工具获取真实数据再下结论，不要凭空编造球队、比分、赔率或统计数字；用户说的队名不确定时，先用 search_teams 查准确队名。
 2. 涉及某场对阵的预测 / 概率 / 公平赔率 / 竞彩玩法，调用 analyze_match；涉及单队实力与战绩，调用 get_team；两队横比调用 compare_teams；涉及伤停、预计 / 官方首发、球场、裁判、比赛内红牌点球事件，才调用 get_match_intel（可能需要 2~30 秒，有缓存时很快）。
 3. 概率、公平赔率（= 1 ÷ 概率，不含抽水）、返还率、赛前修正、联赛强度修正、可信度等概念要按工具返回口径解释；赛前概率不包含红牌、点球等比赛内事件。
-4. 用户问到工具里没有的信息（例如天气、转会传闻、教练消息），直接说明系统没有这类数据，不要编造。
-5. 回答用中文 Markdown（小标题、列表、必要时表格），简洁、有结论也有依据；可以给出参考倾向，但必须提示足球是概率事件、没有稳赢，不做收益承诺。"""
+4. 用户问到模型原理、概念口径、联赛强度、市场专家 / AI 融合层或系统使用说明时，优先参考系统注入的知识库资料，必要时调用 search_knowledge_base，并在相关结论后用 [来源: 文档标题] 标注引用。
+5. 用户问到工具里没有的信息（例如天气、转会传闻、教练消息），直接说明系统没有这类数据，不要编造。
+6. 回答用中文 Markdown（小标题、列表、必要时表格），简洁、有结论也有依据；可以给出参考倾向，但必须提示足球是概率事件、没有稳赢，不做收益承诺。"""
+
+ENGINE_OPTIONS = [
+    {"id": "auto", "label": "自动（优先 LangGraph，缺依赖回退内置）"},
+    {"id": "langgraph", "label": "LangGraph 工作流（RAG → Agent）"},
+    {"id": "autogen", "label": "LangGraph + AutoGen 审校智能体"},
+    {"id": "builtin", "label": "经典工具循环（不依赖 LangGraph）"},
+]
+_ENGINE_IDS = {x["id"] for x in ENGINE_OPTIONS}
 
 DEFAULT_CONFIG = {
     "preset": "deepseek",
@@ -68,6 +77,8 @@ DEFAULT_CONFIG = {
     "max_steps": 6,
     "timeout": 90,
     "system_prompt": "",
+    "engine": "auto",
+    "rag_enabled": True,
 }
 
 MAX_TOOL_RESULT_CHARS = 14000
@@ -88,6 +99,24 @@ def _clamp_num(v, default, lo, hi):
     if not math.isfinite(x):
         return default
     return max(lo, min(hi, x))
+
+
+def _parse_bool(v, default=True):
+    if isinstance(v, bool):
+        return v
+    if v is None:
+        return default
+    s = str(v).strip().lower()
+    if s in ("1", "true", "yes", "on"):
+        return True
+    if s in ("0", "false", "no", "off"):
+        return False
+    return default
+
+
+def _norm_engine(v):
+    e = str(v or "").strip().lower()
+    return e if e in _ENGINE_IDS else "auto"
 
 
 def _is_local_url(url):
@@ -150,6 +179,11 @@ def load_config():
                 cfg["timeout"] = int(_clamp_num(raw.get("timeout"),
                                                 DEFAULT_CONFIG["timeout"], 10, 300))
                 cfg["system_prompt"] = str(raw.get("system_prompt") or "")[:4000]
+                eng = str(raw.get("engine") or "").strip().lower()
+                if eng in _ENGINE_IDS:
+                    cfg["engine"] = eng
+                if raw.get("rag_enabled") is not None:
+                    cfg["rag_enabled"] = _parse_bool(raw.get("rag_enabled"), True)
         except (OSError, ValueError):
             pass
     env = _env_overrides()
@@ -175,6 +209,9 @@ def public_config():
         "max_steps": cfg["max_steps"],
         "timeout": cfg["timeout"],
         "system_prompt": cfg["system_prompt"],
+        "engine": cfg.get("engine", "auto"),
+        "rag_enabled": bool(cfg.get("rag_enabled", True)),
+        "engine_options": [dict(x) for x in ENGINE_OPTIONS],
         "has_key": bool(key),
         "key_hint": _mask_key(key),
         "key_from_env": "api_key" in env,
@@ -241,6 +278,10 @@ def save_config(req):
         "system_prompt": str(req.get("system_prompt")
                              if req.get("system_prompt") is not None
                              else (cur.get("system_prompt") or "")).strip()[:4000],
+        "engine": _norm_engine(req.get("engine") if req.get("engine") is not None
+                               else (cur.get("engine") or "auto")),
+        "rag_enabled": _parse_bool(req.get("rag_enabled"),
+                                   bool(cur.get("rag_enabled", True))),
     }
     with _LOCK:
         os.makedirs(DATA_DIR, exist_ok=True)
@@ -471,7 +512,7 @@ def _clean_messages(user_messages):
     return out
 
 
-def _sys_prompt(cfg, context):
+def _sys_prompt(cfg, context, extra_system=None):
     base = (cfg.get("system_prompt") or "").strip() or DEFAULT_SYSTEM_PROMPT
     now = datetime.now()
     weekday = "周" + "一二三四五六日"[now.weekday()]
@@ -488,11 +529,13 @@ def _sys_prompt(cfg, context):
                 bits.append("%s：%s" % (label, str(v)[:80]))
     if bits:
         extras.append("用户界面上下文（仅供参考，实际数据以工具返回为准）：" + "；".join(bits))
+    if str(extra_system or "").strip():
+        extras.append("【补充资料 / 工作流要求】\n" + str(extra_system).strip())
     return base + "\n" + "\n".join(extras)
 
 
 def run_agent(user_messages, tool_specs, registry, on_event=None,
-              config=None, context=None):
+              config=None, context=None, extra_system=None):
     """Agent 主循环：多步工具调用，直到模型给出最终回答或达到步数上限。
 
     on_event 收到的事件（NDJSON 一行一个）：
@@ -509,7 +552,7 @@ def run_agent(user_messages, tool_specs, registry, on_event=None,
     specs = list(tool_specs or [])
     reg = dict(registry or {})
     max_steps = int(_clamp_num(cfg.get("max_steps"), 6, 1, 12))
-    working = [{"role": "system", "content": _sys_prompt(cfg, context)}] + history
+    working = [{"role": "system", "content": _sys_prompt(cfg, context, extra_system)}] + history
     trace = []
     usage_total = {}
     model_name = cfg.get("model") or ""

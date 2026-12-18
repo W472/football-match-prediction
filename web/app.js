@@ -114,6 +114,17 @@
       abort: null,
       traceOpen: Object.create(null),
     },
+    kb: {                  // 知识库 / RAG 管理
+      status: null,
+      docs: [],
+      stack: null,
+      loaded: false,
+      loading: false,
+      results: null,
+      searchQ: '',
+      editingId: '',
+      readonly: false,
+    },
   };
 
   // ---------------------------------------------------------------- 队徽
@@ -856,6 +867,7 @@
 
   // ---------------------------------------------------------------- 分析
   let debounceTimer = null;
+  let analysisSeq = 0;      // 分析请求序号：切换对阵/改参数后，旧请求的结果一律丢弃
   function schedule(ms) {
     clearTimeout(debounceTimer);
     debounceTimer = setTimeout(runAnalysis, ms == null ? 300 : ms);
@@ -885,16 +897,23 @@
   }
 
   async function runAnalysis() {
+    clearTimeout(debounceTimer);
+    const seq = ++analysisSeq;
     if (state.busy) { state.pending = true; return; }
     state.busy = true;
     setBusy(true);
     setStatus('计算中…', 'busy');
+    const body = payload();
+    const bodyKey = JSON.stringify(body);
+    // 回包时若已有更新的请求，或用户已改动对阵/参数，这次结果就过期了
+    const isStale = () => seq !== analysisSeq || JSON.stringify(payload()) !== bodyKey;
     try {
       // 分析结果与市场专家状态一起拿：专家卡要展示每个玩法的验证 LogLoss
       const [d, expStatus] = await Promise.all([
-        api('/api/analyze', payload()),
+        api('/api/analyze', body),
         api('/api/experts').catch(() => null),
       ]);
+      if (isStale()) return;
       state.experts = expStatus;
       state.result = d;
       state.params.home = d.fixture.home;
@@ -917,6 +936,7 @@
         loadIntel();
       }
     } catch (e) {
+      if (isStale()) return;
       const shortManual = state.params.dataFile === MANUAL_KEY && state.matches.length < 10;
       setStatus(shortManual ? '等数据' : '计算失败', shortManual ? 'busy' : 'err');
       if (!shortManual) toast(e.message, true);
@@ -933,7 +953,10 @@
     } finally {
       state.busy = false;
       setBusy(false);
-      if (state.pending) { state.pending = false; runAnalysis(); }
+      if (state.pending || isStale()) {
+        state.pending = false;
+        runAnalysis();
+      }
     }
   }
 
@@ -946,6 +969,7 @@
     if (tab === 'home') { renderHome(); loadHome(); }
     if (tab === 'players') { renderPlayers(); loadPlayers(); }
     if (tab === 'ai') renderAi();
+    if (tab === 'kb') renderKb();
     if (tab === 'backtest' && !$('#btRun')) renderBacktestShell();
     if (tab === 'compare') renderCompare();
     if (tab === 'standings') renderStandings();
@@ -4801,8 +4825,10 @@
   }
 
   // ---------------------------------------------------------------- AI 助手（大模型 + Agent）
-  // 后端：llm_agent.py（OpenAI 兼容客户端 + 多步工具循环）+ agent_tools.py（10 个本地工具）。
-  // 前端：流式读取 NDJSON 事件（llm_start / tool_start / tool_end / final / error），实时展示工具轨迹。
+  // 后端：agent_graph.py（LangGraph 工作流 + AutoGen 审校 + RAG 检索）→ llm_agent.py（OpenAI 兼容客户端
+  // + 多步工具循环）+ agent_tools.py（11 个本地工具）+ knowledge_base.py（本地知识库）。
+  // 前端：流式读取 NDJSON 事件（workflow_start / rag_start / rag_end / llm_start / tool_start / tool_end /
+  // review_start / review_end / final / error），实时展示编排阶段、知识库命中与工具轨迹。
   const AI_TOOL_LABELS = {
     analyze_match: '比赛建模分析',
     get_team: '球队档案',
@@ -4814,7 +4840,25 @@
     get_player_stats: '球员榜',
     get_leagues: '联赛配置',
     get_data_overview: '数据概览',
+    search_knowledge_base: '知识库检索',
   };
+  const AI_ENGINE_LABELS = {
+    auto: '自动',
+    langgraph: 'LangGraph',
+    autogen: 'LangGraph + AutoGen',
+    builtin: '经典循环',
+  };
+
+  function aiEngineLabel(id) {
+    return AI_ENGINE_LABELS[id] || id || '自动';
+  }
+
+  function aiEngineDesc(id) {
+    if (id === 'autogen') return 'AutoGen 审校';
+    if (id === 'langgraph') return 'LangGraph';
+    if (id === 'builtin') return '经典循环';
+    return '自动编排';
+  }
 
   function aiToolLabel(name) {
     return AI_TOOL_LABELS[name] || name || '工具';
@@ -4894,6 +4938,10 @@
         '<input class="text-input" id="aiMaxTokens" type="number" min="64" max="8192" step="64" value="1800"></label>' +
       '<label class="ai-field"><span>最多工具步数</span>' +
         '<input class="text-input" id="aiSteps" type="number" min="1" max="12" step="1" value="6"></label>' +
+      '<label class="ai-field"><span>编排引擎（LangGraph / AutoGen）</span>' +
+        '<select class="select" id="aiEngine"></select></label>' +
+      '<label class="ai-field"><span>知识库检索增强（RAG）</span>' +
+        '<select class="select" id="aiRag"><option value="1">启用（推荐）</option><option value="0">关闭</option></select></label>' +
       '<label class="ai-field ai-field-wide"><span>自定义系统提示词（可选，留空使用内置足球分析助手规则）</span>' +
         '<textarea class="text-input ai-prompt" id="aiPrompt" rows="3" spellcheck="false" placeholder="留空即使用默认提示词"></textarea></label>' +
     '</div>' +
@@ -4904,6 +4952,7 @@
       '<span class="ai-cfg-status" id="aiCfgStatus"></span>' +
     '</div>' +
     '<p class="ai-cfg-note">支持 DeepSeek / 通义千问（DashScope 兼容模式）/ OpenAI / Kimi / 本地 Ollama（本机地址可免 Key）及任何 OpenAI 兼容的 /chat/completions 接口；' +
+      '编排引擎可选用 LangGraph 工作流与 AutoGen 审校智能体（可选依赖见 <code>requirements.txt</code>，未安装时自动回退经典循环），RAG 检索本地「知识库」；' +
       'Key 仅写入本机 <code>数据/大模型配置.json</code>。环境变量 <code>FOOTDAD_LLM_BASE_URL</code> / <code>FOOTDAD_LLM_API_KEY</code> / <code>FOOTDAD_LLM_MODEL</code> 优先级更高。</p>';
   }
 
@@ -4973,6 +5022,21 @@
     $('#aiTemp').value = cfg.temperature != null ? cfg.temperature : 0.4;
     $('#aiMaxTokens').value = cfg.max_tokens != null ? cfg.max_tokens : 1800;
     $('#aiSteps').value = cfg.max_steps != null ? cfg.max_steps : 6;
+    const engSel = $('#aiEngine');
+    if (engSel) {
+      const opts = (cfg.engine_options && cfg.engine_options.length)
+        ? cfg.engine_options : [{ id: 'auto', label: '自动' }];
+      engSel.innerHTML = opts.map((p) =>
+        '<option value="' + esc(p.id) + '">' + esc(p.label) + '</option>').join('');
+      engSel.value = cfg.engine || 'auto';
+      const stack = cfg.stack || {};
+      Array.from(engSel.options).forEach((opt) => {
+        if (opt.value === 'langgraph' && !(stack.langgraph && stack.langgraph.ready)) opt.textContent += '（未安装）';
+        if (opt.value === 'autogen' && !(stack.autogen && stack.autogen.ready)) opt.textContent += '（未安装）';
+      });
+    }
+    const ragSel = $('#aiRag');
+    if (ragSel) ragSel.value = cfg.rag_enabled === false ? '0' : '1';
     $('#aiPrompt').value = cfg.system_prompt || '';
     const panel = $('#aiCfg');
     if (panel) panel.hidden = !state.ai.configOpen;
@@ -5035,6 +5099,8 @@
       temperature: parseFloat(val('aiTemp') || '0.4'),
       max_tokens: parseInt(val('aiMaxTokens') || '1800', 10),
       max_steps: parseInt(val('aiSteps') || '6', 10),
+      engine: val('aiEngine') || 'auto',
+      rag_enabled: val('aiRag') !== '0',
       system_prompt: String(val('aiPrompt')).trim(),
     };
     if (!isFinite(body.temperature)) body.temperature = 0.4;
@@ -5110,14 +5176,15 @@
     const hasPair = f && f.home && f.away;
     return '<div class="ai-welcome">' +
       '<div class="ai-welcome-title">AI 足球分析助手</div>' +
-      '<div class="ai-welcome-text">我会先调用本地模型工具（比赛建模、球队档案、积分榜、球员榜、赛前情报等）拿到真实数据，再结合你的问题给出中文解读。' +
+      '<div class="ai-welcome-text">我会先检索本地知识库（RAG）并调用本地模型工具（比赛建模、球队档案、积分榜、球员榜、赛前情报等）拿到真实数据，再结合你的问题给出带依据与来源标注的中文解读。' +
         (cfg && !cfg.configured
           ? '<br><b class="ai-gold">当前还没配置大模型</b>：点右上角「模型配置」填写 API 地址 / 模型 / API Key 并保存，或填入本机 Ollama 地址。'
           : '') +
       '</div>' +
       '<div class="ai-welcome-tips">' +
         (hasPair ? '<span class="pill">当前对阵：<b>' + esc(f.home) + ' vs ' + esc(f.away) + '</b></span>' : '') +
-        '<span class="pill">10 个本地工具</span><span class="pill">多步 Agent 循环</span><span class="pill">流式工具轨迹</span>' +
+        '<span class="pill">11 个本地工具</span><span class="pill">LangGraph 编排</span>' +
+        '<span class="pill">AutoGen 审校</span><span class="pill">RAG 知识库</span><span class="pill">流式工具轨迹</span>' +
       '</div>' +
     '</div>';
   }
@@ -5172,15 +5239,34 @@
         body = '<div class="ai-warn">已达到最大工具步数上限，以下是强制收尾的总结</div>' + body;
       }
       const metaBits = [];
+      if (m.engine) metaBits.push(aiEngineDesc(m.engine));
       if (m.steps) metaBits.push('工具步数 ' + m.steps);
+      if (m.rag && m.rag.enabled) {
+        const nh = (m.rag.hits || []).length;
+        metaBits.push(nh ? 'RAG ' + nh + ' 条' : 'RAG 无命中');
+      }
+      if (m.review && m.review.engine) {
+        metaBits.push(m.review.ok ? (m.review.changed ? 'AutoGen 已修订' : 'AutoGen 审校通过')
+          : 'AutoGen 未完成');
+      }
       if (m.model) metaBits.push(m.model);
       if (m.usage && (m.usage.prompt_tokens || m.usage.completion_tokens || m.usage.total_tokens)) {
         const tk = m.usage.total_tokens || ((m.usage.prompt_tokens || 0) + (m.usage.completion_tokens || 0));
         metaBits.push('tokens ' + tk);
       }
+      const cites = [];
+      if (m.rag && Array.isArray(m.rag.citations)) {
+        m.rag.citations.forEach((c) => {
+          const t = c && (c.title || c.doc);
+          if (t && cites.indexOf(t) < 0) cites.push(t);
+        });
+      }
+      const refsHtml = cites.length
+        ? '<div class="ai-refs"><b>知识库参考：</b>' + cites.map((t) => '<span class="ai-ref-chip">' + esc(t) + '</span>').join('') + '</div>'
+        : '';
       parts.push('<div class="ai-msg assistant">' +
         '<div class="ai-role">AI 助手</div>' +
-        '<div class="ai-bubble">' + body +
+        '<div class="ai-bubble">' + body + refsHtml +
           (metaBits.length ? '<div class="ai-meta">' + esc(metaBits.join(' · ')) + '</div>' : '') +
         '</div>' +
         (hasTrace ? aiTraceHtml(m.trace, i, !!state.ai.traceOpen[i], false) : '') +
@@ -5188,10 +5274,27 @@
     });
     if (state.ai.live) {
       const lv = state.ai.live;
+      const lvTags = [];
+      if (lv.engine) lvTags.push(aiEngineDesc(lv.engine));
+      if (lv.rag && lv.rag.done) {
+        lvTags.push(lv.rag.hits && lv.rag.hits.length
+          ? 'RAG 命中 ' + lv.rag.hits.length + ' 条'
+          : (lv.rag.error ? 'RAG 异常' : 'RAG 无命中'));
+      }
+      if (lv.review && lv.review.done) {
+        lvTags.push(lv.review.ok ? (lv.review.changed ? 'AutoGen 已修订' : 'AutoGen 审校通过')
+          : 'AutoGen 未完成');
+      }
+      const lvLines = (lv.rag && lv.rag.done && lv.rag.hits && lv.rag.hits.length)
+        ? '<div class="ai-live-rag">命中：' + lv.rag.hits.slice(0, 4).map((h) =>
+          esc(h.title || '') + (h.heading && h.heading !== h.title ? ' / ' + esc(h.heading) : '')).join('；') + '</div>'
+        : '';
       parts.push('<div class="ai-msg assistant is-live">' +
         '<div class="ai-role">AI 助手</div>' +
         '<div class="ai-bubble"><div class="ai-phase"><span class="spinner"></span>' +
-          esc(lv.phase || '处理中…') + '</div></div>' +
+          esc(lv.phase || '处理中…') + '</div>' +
+          (lvTags.length ? '<div class="ai-live-tags">' + lvTags.map((t) => '<span class="pill">' + esc(t) + '</span>').join('') + '</div>' : '') +
+          lvLines + '</div>' +
         (lv.trace && lv.trace.length ? aiTraceHtml(lv.trace, -1, true, true) : '') +
       '</div>');
     }
@@ -5238,7 +5341,17 @@
     const src = '数据源 ' + (state.params.dataFile || '—') +
       (f && f.home && f.away ? ' · 当前对阵 ' + f.home + ' vs ' + f.away : '');
     const envTxt = (cfg.key_from_env || cfg.base_url_from_env || cfg.model_from_env) ? ' · 部分配置来自环境变量' : '';
-    el.innerHTML = '<span>模型 ' + esc(cfg.model || '') + ' · 本地工具取数 · ' + esc(src) + esc(envTxt) +
+    const stack = cfg.stack || {};
+    const lgReady = stack.langgraph && stack.langgraph.ready;
+    const agReady = stack.autogen && stack.autogen.ready;
+    const ragSt = stack.rag || {};
+    const engTxt = '引擎 ' + aiEngineLabel(cfg.engine || 'auto') +
+      (lgReady ? ' · LangGraph ' + (stack.langgraph.version || '') : ' · 无 LangGraph') +
+      (agReady ? ' · AutoGen ' + (stack.autogen.version || '') : ' · 无 AutoGen');
+    const ragTxt = cfg.rag_enabled === false ? ' · RAG 已关闭'
+      : ' · RAG ' + (ragSt.docs ? ragSt.docs + ' 篇/' + ragSt.chunks + ' 块' : '未索引');
+    el.innerHTML = '<span>模型 ' + esc(cfg.model || '') + ' · ' + esc(engTxt) + esc(ragTxt) +
+      ' · 本地工具取数 · ' + esc(src) + esc(envTxt) +
       ' · Enter 发送 / Shift+Enter 换行</span>';
   }
 
@@ -5283,6 +5396,56 @@
   function handleAiEvent(ev) {
     if (!ev || !ev.type) return false;
     const live = state.ai.live;
+    if (ev.type === 'workflow_start') {
+      if (live) {
+        live.engine = ev.engine || '';
+        live.workflow = ev.workflow || null;
+        live.phase = '编排工作流 · ' + aiEngineLabel(ev.engine) +
+          '（' + ((ev.nodes || []).join(' → ')) + '）';
+      }
+      paintAiMessages(true);
+      return false;
+    }
+    if (ev.type === 'rag_start') {
+      if (live) {
+        live.phase = ev.enabled === false ? '知识库检索已关闭' : '检索本地知识库（RAG）…';
+        live.rag = { running: true, done: false, hits: [], citations: [], error: '' };
+      }
+      paintAiMessages(true);
+      return false;
+    }
+    if (ev.type === 'rag_end') {
+      if (live) {
+        const hits = Array.isArray(ev.hits) ? ev.hits : [];
+        live.rag = { done: true, enabled: ev.enabled !== false, hits,
+          citations: Array.isArray(ev.citations) ? ev.citations : [],
+          ms: ev.ms || 0, error: ev.error || '' };
+        if (ev.enabled === false) live.phase = '知识库检索已关闭，开始调用模型…';
+        else if (hits.length) live.phase = '知识库命中 ' + hits.length + ' 条（' + (ev.ms || 0) + ' ms）· 调用模型分析…';
+        else live.phase = ev.error ? '知识库检索失败，继续调用模型…' : '知识库未命中，继续调用模型…';
+      }
+      paintAiMessages(true);
+      return false;
+    }
+    if (ev.type === 'review_start') {
+      if (live) {
+        live.phase = 'AutoGen 审校智能体核对证据与回答…';
+        live.review = { running: true, done: false };
+      }
+      paintAiMessages(true);
+      return false;
+    }
+    if (ev.type === 'review_end') {
+      if (live) {
+        live.review = { done: true, ok: !!ev.ok, changed: !!ev.changed,
+          ms: ev.ms || 0, error: ev.error || '' };
+        live.phase = ev.ok
+          ? (ev.changed ? '审校完成 · 已修订回答' : '审校完成 · 草稿通过')
+          : '审校未完成 · 使用草稿回答';
+      }
+      paintAiMessages(true);
+      return false;
+    }
     if (ev.type === 'llm_start') {
       if (live) {
         live.step = ev.step || 0;
@@ -5330,6 +5493,10 @@
         usage: ev.usage || null,
         model: ev.model || '',
         truncated: !!ev.truncated,
+        engine: ev.engine || (live && live.engine) || '',
+        workflow: ev.workflow || (live && live.workflow) || null,
+        rag: ev.rag || (live && live.rag && live.rag.done ? live.rag : null),
+        review: ev.review || (live && live.review && live.review.done ? live.review : null),
       });
       state.ai.live = null;
       paintAiMessages(true);
@@ -5363,7 +5530,8 @@
     if (state.ai.messages.length > 30) state.ai.messages = state.ai.messages.slice(-30);
     saveAiHistory();
     state.ai.busy = true;
-    state.ai.live = { phase: '连接模型…', trace: [], step: 0, maxSteps: 0 };
+    state.ai.live = { phase: '连接模型…', trace: [], step: 0, maxSteps: 0,
+      engine: '', workflow: null, rag: null, review: null };
     const ac = new AbortController();
     state.ai.abort = ac;
     setAiBusyUi(true);
@@ -5456,6 +5624,344 @@
     sendAiMessage('请解读当前对阵：' + f.home + ' vs ' + f.away +
       (state.params.neutral ? '（中立场）' : '') +
       '。请调用本地模型工具获取分析、球队档案与必要的赛前情报，给出胜平负倾向、最可能比分、总进球与双方进球判断、让球参考，并说明关键依据与风险点。');
+  }
+
+  // ---------------------------------------------------------------- 知识库（RAG 文档管理）
+  // 后端：knowledge_base.py（Markdown 分节切块 + CJK bigram/BM25 检索 + 索引持久化）。
+  // 前端：左侧检索/文档列表，右侧 Markdown 编辑器；保存/删除后自动重建索引。
+  function kbShellHtml() {
+    return '<div class="grid">' +
+      '<section class="card span-12 kb-card">' +
+        '<div class="card-head ai-head">' +
+          '<div class="card-title"><i></i>本地知识库 · RAG <span class="pill" id="kbPill">读取中…</span></div>' +
+          '<div class="ai-head-act">' +
+            '<button class="rf-btn" type="button" data-act="kb-new">新建文档</button>' +
+            '<button class="rf-btn ghost" type="button" data-act="kb-rebuild">重建索引</button>' +
+            '<button class="rf-btn ghost" type="button" data-act="kb-refresh">刷新</button>' +
+          '</div>' +
+        '</div>' +
+        '<div class="kb-stack" id="kbStack"></div>' +
+        '<div class="kb-layout">' +
+          '<div class="kb-side">' +
+            '<div class="kb-search">' +
+              '<input class="text-input" id="kbSearchInput" spellcheck="false" autocomplete="off" ' +
+                'placeholder="检索知识库，例如：公平赔率 / 联赛强度 / RAG">' +
+              '<button class="btn" type="button" data-act="kb-search">检索</button>' +
+            '</div>' +
+            '<div class="kb-results" id="kbResults" hidden></div>' +
+            '<div class="kb-docs" id="kbDocs"></div>' +
+          '</div>' +
+          '<div class="kb-main" id="kbEditor"></div>' +
+        '</div>' +
+      '</section>' +
+    '</div>';
+  }
+
+  function renderKb() {
+    const host = $('#view-kb');
+    if (!host) return;
+    if (!$('#kbShell', host)) {
+      host.innerHTML = kbShellHtml();
+      const card = $('#view-kb .kb-card');
+      if (card) card.id = 'kbShell';
+      paintKbEditor(null);
+    }
+    paintKb();
+    if (!state.kb.loaded && !state.kb.loading) loadKb();
+  }
+
+  let kbLoadReq = null;
+  async function loadKb() {
+    if (kbLoadReq) return kbLoadReq;
+    state.kb.loading = true;
+    paintKb();
+    kbLoadReq = (async () => {
+      try {
+        const [docsRes, stack] = await Promise.all([
+          api('/api/kb/docs'),
+          api('/api/ai/status').catch(() => null),
+        ]);
+        state.kb.docs = Array.isArray(docsRes.docs) ? docsRes.docs : [];
+        state.kb.status = docsRes.status || null;
+        if (stack) state.kb.stack = stack;
+        state.kb.loaded = true;
+      } catch (e) {
+        state.kb.loaded = false;
+        toast('读取知识库失败：' + e.message, true);
+      } finally {
+        state.kb.loading = false;
+        kbLoadReq = null;
+      }
+      paintKb();
+      return state.kb;
+    })();
+    return kbLoadReq;
+  }
+
+  function paintKb() {
+    const pill = $('#kbPill');
+    if (!pill) return;
+    const st = state.kb.status;
+    const stack = state.kb.stack || (state.ai.config && state.ai.config.stack) || {};
+    if (state.kb.loading && !state.kb.loaded) {
+      pill.className = 'pill';
+      pill.textContent = '读取中…';
+      pill.title = '';
+    } else if (st) {
+      pill.className = 'pill ' + (st.stale ? 'gold' : 'green');
+      pill.textContent = '● ' + (st.docs || 0) + ' 篇 · ' + (st.chunks || 0) + ' 块' +
+        (st.stale ? ' · 待重建' : '');
+      pill.title = '索引构建时间：' + (st.builtAt || '—') + '\n索引文件：' + (st.indexFile || '');
+    } else {
+      pill.className = 'pill';
+      pill.textContent = state.kb.loaded ? '暂无索引' : '未加载';
+      pill.title = '';
+    }
+    paintKbStack(stack);
+    paintKbDocs();
+    paintKbResults();
+  }
+
+  function paintKbStack(stack) {
+    const el = $('#kbStack');
+    if (!el) return;
+    stack = stack || {};
+    const st = state.kb.status || {};
+    const lg = stack.langgraph || {};
+    const ag = stack.autogen || {};
+    const rag = stack.rag || {};
+    const bits = [];
+    bits.push('<span class="pill ' + (st.stale ? 'gold' : 'green') + '">RAG 索引 ' +
+      esc(String(st.docs != null ? st.docs : (rag.docs || 0))) + ' 篇 / ' +
+      esc(String(st.chunks != null ? st.chunks : (rag.chunks || 0))) + ' 块</span>');
+    if (st.builtAt) bits.push('<span class="pill">构建于 ' + esc(st.builtAt) + '</span>');
+    if (st.rerank) bits.push('<span class="pill">检索 ' + esc(st.rerank) + '</span>');
+    bits.push('<span class="pill ' + (lg.ready ? 'green' : 'red') + '">LangGraph ' +
+      (lg.ready ? esc(lg.version || '已就绪') : '未安装') + '</span>');
+    bits.push('<span class="pill ' + (ag.ready ? 'green' : 'red') + '">AutoGen ' +
+      (ag.ready ? esc(ag.version || '已就绪') : '未安装') + '</span>');
+    if (stack.default_engine) {
+      bits.push('<span class="pill">默认引擎 ' + esc(aiEngineLabel(stack.default_engine)) + '</span>');
+    }
+    const dirs = [];
+    if (st.kbDir) dirs.push('文档目录：' + st.kbDir);
+    if (st.indexFile) dirs.push('索引文件：' + st.indexFile);
+    el.innerHTML = '<div class="kb-stack-row">' + bits.join('') + '</div>' +
+      (dirs.length ? '<div class="kb-stack-dirs">' + esc(dirs.join(' · ')) + '</div>' : '');
+  }
+
+  function paintKbDocs() {
+    const el = $('#kbDocs');
+    if (!el) return;
+    if (state.kb.loading && !state.kb.loaded) {
+      el.innerHTML = '<div class="kb-empty">读取文档列表…</div>';
+      return;
+    }
+    const docs = state.kb.docs || [];
+    if (!docs.length) {
+      el.innerHTML = '<div class="kb-empty">知识库还没有文档。点右上角「新建文档」，或把 Markdown 放进项目的「知识库」目录后点「重建索引」。</div>';
+      return;
+    }
+    el.innerHTML = '<div class="kb-docs-title">文档（' + docs.length + '）</div>' +
+      docs.map((d) => {
+        const active = state.kb.editingId === d.id ? ' is-active' : '';
+        return '<button class="kb-doc' + active + '" type="button" data-act="kb-open" data-id="' + esc(d.id) + '">' +
+          '<span class="kb-doc-title">' + esc(d.title || d.id) + '</span>' +
+          '<span class="kb-doc-meta">' + (d.readonly ? '只读 · ' : '') +
+            esc(String(d.chars || 0)) + ' 字 · ' + esc(String(d.chunks || 0)) + ' 块</span>' +
+        '</button>';
+      }).join('');
+  }
+
+  function paintKbResults() {
+    const el = $('#kbResults');
+    if (!el) return;
+    const res = state.kb.results;
+    if (!res) { el.hidden = true; el.innerHTML = ''; return; }
+    el.hidden = false;
+    if (res.loading) {
+      el.innerHTML = '<div class="kb-results-head">检索「' + esc(res.query || '') + '」中…</div>';
+      return;
+    }
+    const hits = res.hits || [];
+    if (!hits.length) {
+      el.innerHTML = '<div class="kb-results-head">检索「' + esc(res.query || '') + '」· ' +
+        (res.error ? '失败：' + esc(res.error) : '无命中') + '</div>';
+      return;
+    }
+    el.innerHTML = '<div class="kb-results-head">检索「' + esc(res.query || '') + '」· ' + hits.length + ' 条命中</div>' +
+      hits.map((h) => '<div class="kb-hit">' +
+        '<div class="kb-hit-head"><b>' + esc(h.title || h.doc || '') + '</b>' +
+          (h.heading && h.heading !== h.title ? '<span>/ ' + esc(h.heading) + '</span>' : '') +
+          '<span class="kb-hit-score">' + esc(Number(h.score || 0).toFixed(2)) + '</span>' +
+        '</div>' +
+        '<div class="kb-hit-snip">' + esc(h.snippet || '') + '</div>' +
+        '<button class="rf-btn ghost" type="button" data-act="kb-open" data-id="' + esc(h.doc || '') + '">打开文档</button>' +
+      '</div>').join('');
+  }
+
+  function paintKbEditor(doc) {
+    const el = $('#kbEditor');
+    if (!el) return;
+    const id = state.kb.editingId;
+    if (!id) {
+      el.innerHTML = '<div class="kb-placeholder">' +
+        '<div class="kb-placeholder-title">本地知识库（RAG）</div>' +
+        '<p>知识库是本地 Markdown 文档，保存在项目 <code>知识库/</code> 目录。AI 助手每次回答前会先检索这里最相关的片段并注入上下文，回答里用 <code>[来源: 文档标题]</code> 标注引用。</p>' +
+        '<p>可以在这里直接新建 / 编辑文档，也可以把 Markdown 文件放进 <code>知识库/</code> 目录后点「重建索引」。删除的文档会移入 <code>数据/回收站/</code>，可手动找回。</p>' +
+        '<p>左侧可以测试检索效果：输入问题关键词查看 BM25 命中的片段与得分。</p>' +
+      '</div>';
+      return;
+    }
+    const isNew = id === '__new__';
+    const ro = !isNew && !!state.kb.readonly;
+    const title = isNew ? '' : (doc && doc.title != null ? doc.title : '');
+    const content = isNew ? '' : (doc && doc.content != null ? doc.content : '');
+    el.innerHTML = '<div class="kb-ed">' +
+      '<div class="kb-ed-head">' +
+        '<span class="kb-ed-tag">' + (isNew ? '新建文档' : (ro ? '系统文档 · 只读' : '编辑文档')) + '</span>' +
+        (!isNew ? '<code class="kb-ed-id">' + esc(id) + '</code>' : '') +
+        ((doc && doc.chars && !isNew) ? '<span class="kb-ed-chars">' + esc(String(doc.chars)) + ' 字</span>' : '') +
+      '</div>' +
+      '<input class="text-input kb-title-input" id="kbTitle" maxlength="80" spellcheck="false" ' +
+        'placeholder="文档标题（如：竞彩返还率口径）" value="' + esc(title) + '"' + (ro ? ' disabled' : '') + '>' +
+      '<textarea class="kb-textarea" id="kbContent" spellcheck="false" ' +
+        'placeholder="用 Markdown 写文档内容，建议用 ## 小节标题组织；AI 检索时会按小节切块。"' +
+        (ro ? ' readonly' : '') + '>' + esc(content) + '</textarea>' +
+      '<div class="kb-ed-act">' +
+        (ro
+          ? '<span class="kb-ed-hint">只读系统文档：可在项目根目录修改 README.md；如需扩展请「新建文档」。</span>'
+          : '<button class="rf-btn" type="button" data-act="kb-save">' + (isNew ? '保存并建索引' : '保存修改') + '</button>') +
+        '<button class="rf-btn ghost" type="button" data-act="kb-cancel">关闭</button>' +
+        (!isNew && !ro ? '<button class="rf-btn ghost kb-del" type="button" data-act="kb-del" data-id="' + esc(id) + '">删除文档</button>' : '') +
+        '<span class="ai-cfg-status" id="kbEditStatus"></span>' +
+      '</div>' +
+    '</div>';
+  }
+
+  async function kbOpen(id) {
+    if (!id) return;
+    try {
+      const doc = await api('/api/kb/doc?id=' + encodeURIComponent(id));
+      state.kb.editingId = doc.id || id;
+      state.kb.readonly = !!doc.readonly;
+      paintKbEditor(doc);
+      paintKbDocs();
+      const el = $('#kbEditor');
+      if (el && el.scrollIntoView) el.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    } catch (e) {
+      toast('打开文档失败：' + e.message, true);
+    }
+  }
+
+  function kbNew() {
+    state.kb.editingId = '__new__';
+    state.kb.readonly = false;
+    paintKbEditor(null);
+    paintKbDocs();
+    const t = $('#kbTitle');
+    if (t) t.focus();
+  }
+
+  async function kbSave() {
+    const titleEl = $('#kbTitle');
+    const contentEl = $('#kbContent');
+    const status = $('#kbEditStatus');
+    if (!titleEl || !contentEl) return;
+    const title = titleEl.value.trim();
+    const content = contentEl.value;
+    if (content.trim().length < 10) {
+      if (status) { status.className = 'ai-cfg-status err'; status.textContent = '内容太短（至少 10 个字）'; }
+      toast('内容太短（至少 10 个字）', true);
+      return;
+    }
+    const btn = $('[data-act="kb-save"]');
+    if (btn) btn.disabled = true;
+    if (status) { status.className = 'ai-cfg-status'; status.textContent = '保存并重建索引中…'; }
+    const isNew = state.kb.editingId === '__new__';
+    const body = { title: title, content: content };
+    if (!isNew) body.id = state.kb.editingId;
+    try {
+      const r = await api('/api/kb/add', body);
+      state.kb.editingId = r.id || state.kb.editingId;
+      state.kb.readonly = false;
+      if (r.status) state.kb.status = r.status;
+      toast('已保存：' + (r.title || title || state.kb.editingId) +
+        (r.chunks != null ? '（' + r.chunks + ' 块）' : ''));
+      await loadKb();
+      try {
+        const doc = await api('/api/kb/doc?id=' + encodeURIComponent(state.kb.editingId));
+        paintKbEditor(doc);
+      } catch (e) {
+        paintKbEditor(null);
+      }
+      paintKbDocs();
+    } catch (e) {
+      if (status) { status.className = 'ai-cfg-status err'; status.textContent = '保存失败：' + e.message; }
+      toast('保存失败：' + e.message, true);
+      if (btn) btn.disabled = false;
+    }
+  }
+
+  async function kbDelete(id) {
+    if (!id) return;
+    if (!confirm('确定删除文档「' + id + '」？\n删除后会移入「数据/回收站/」，并立即重建索引。')) return;
+    try {
+      const r = await api('/api/kb/delete', { id: id });
+      if (r.status) state.kb.status = r.status;
+      state.kb.editingId = '';
+      state.kb.readonly = false;
+      if (state.kb.results) {
+        const kept = (state.kb.results.hits || []).filter((h) => h.doc !== id);
+        state.kb.results = Object.assign({}, state.kb.results, { hits: kept });
+      }
+      toast('已删除文档并重建索引' + (r.recycledTo ? '（已移入回收站）' : ''));
+      await loadKb();
+      paintKbEditor(null);
+    } catch (e) {
+      toast('删除失败：' + e.message, true);
+    }
+  }
+
+  async function kbRebuild() {
+    const btn = $('[data-act="kb-rebuild"]');
+    if (btn) { btn.disabled = true; btn.textContent = '重建中…'; }
+    try {
+      const st = await api('/api/kb/rebuild', {});
+      state.kb.status = st;
+      toast('索引已重建：' + (st.docs || 0) + ' 篇文档 / ' + (st.chunks || 0) + ' 个片段');
+      await loadKb();
+    } catch (e) {
+      toast('重建索引失败：' + e.message, true);
+    } finally {
+      if (btn) { btn.disabled = false; btn.textContent = '重建索引'; }
+    }
+  }
+
+  let kbSearchSeq = 0;
+  async function kbSearch() {
+    const inp = $('#kbSearchInput');
+    if (!inp) return;
+    const q = inp.value.trim();
+    state.kb.searchQ = q;
+    if (!q) {
+      state.kb.results = null;
+      paintKbResults();
+      return;
+    }
+    const seq = ++kbSearchSeq;
+    state.kb.results = { loading: true, query: q, hits: [] };
+    paintKbResults();
+    try {
+      const r = await api('/api/kb/search?q=' + encodeURIComponent(q) + '&k=5');
+      if (seq !== kbSearchSeq) return;
+      state.kb.results = { loading: false, query: q, hits: Array.isArray(r.hits) ? r.hits : [] };
+    } catch (e) {
+      if (seq !== kbSearchSeq) return;
+      state.kb.results = { loading: false, query: q, hits: [], error: e.message };
+      toast('检索失败：' + e.message, true);
+    }
+    paintKbResults();
   }
 
   // ---------------------------------------------------------------- 极简安全 Markdown
@@ -6086,6 +6592,35 @@
     });
     $('#view-ai').addEventListener('input', (e) => {
       if (e.target.id === 'aiInput') autoGrowAiInput();
+    });
+
+    // ---- 知识库：文档管理 / 检索 ----
+    $('#view-kb').addEventListener('click', (e) => {
+      const btn = e.target.closest('[data-act]');
+      if (!btn) return;
+      const act = btn.dataset.act;
+      if (act === 'kb-new') kbNew();
+      else if (act === 'kb-open') kbOpen(btn.dataset.id);
+      else if (act === 'kb-save') kbSave();
+      else if (act === 'kb-cancel') {
+        state.kb.editingId = '';
+        state.kb.readonly = false;
+        paintKbEditor(null);
+        paintKbDocs();
+      }
+      else if (act === 'kb-del') kbDelete(btn.dataset.id);
+      else if (act === 'kb-rebuild') kbRebuild();
+      else if (act === 'kb-refresh') {
+        state.kb.loaded = false;
+        loadKb().then(() => { if (state.kb.loaded) toast('知识库状态已刷新'); });
+      }
+      else if (act === 'kb-search') kbSearch();
+    });
+    $('#view-kb').addEventListener('keydown', (e) => {
+      if (e.target.id === 'kbSearchInput' && e.key === 'Enter' && !e.isComposing) {
+        e.preventDefault();
+        kbSearch();
+      }
     });
 
     $('#tabs').addEventListener('click', (e) => {

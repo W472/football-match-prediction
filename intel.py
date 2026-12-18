@@ -24,6 +24,8 @@ FotMob 的搜索建议接口仅保留给队徽解析（team_logos.py）使用。
 """
 
 import datetime
+import gzip
+import io
 import json
 import os
 import re
@@ -39,7 +41,7 @@ MAP_FILE = os.path.join(BASE_DIR, "数据", "队名对照.json")
 LEAGUE_FILE = os.path.join(BASE_DIR, "数据", "联赛配置.json")
 CACHE_DIR = os.path.join(BASE_DIR, "数据", "情报缓存")
 
-ESPN_SITE = "https://site.api.espn.com/apis/site/v2/sports/soccer"
+ESPN_SITE = "https://site.web.api.espn.com/apis/site/v2/sports/soccer"
 ESPN_CORE = "https://sports.core.api.espn.com/v2/sports/soccer"
 ESPN_SEARCH = "https://site.web.api.espn.com/apis/search/v2"
 
@@ -57,6 +59,7 @@ _HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
                   "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
     "Accept": "application/json,text/plain,*/*",
+    "Accept-Encoding": "gzip",
     "Accept-Language": "en-US,en;q=0.9",
 }
 # 重试时轮换的备选 UA
@@ -166,7 +169,11 @@ def _fetch(url, timeout=20):
                 headers["User-Agent"] = _UA_ALT
             req = ureq.Request(url, headers=headers)
             with ureq.urlopen(req, timeout=timeout) as r:
-                return r.read().decode("utf-8", "ignore")
+                raw = r.read()
+                enc = str(r.headers.get("Content-Encoding") or "").lower()
+                if "gzip" in enc:
+                    raw = gzip.GzipFile(fileobj=io.BytesIO(raw)).read()
+                return raw.decode("utf-8", "ignore")
         except Exception as e:
             last = e
             code = getattr(e, "code", None)
@@ -1122,17 +1129,20 @@ def _schedule_events(tid, season=None, refresh=False):
     return list(out)
 
 
-def _find_event(ht, at, home_en, away_en, refresh=False):
+def _find_event(ht, at, home_en, away_en, refresh=False, ev_h=None, ev_a=None):
     """两队共同参加的比赛 → 取最近的未来场（含进行中），否则最近的历史场。"""
     hid = str((ht or {}).get("id") or "")
     aid = str((at or {}).get("id") or "")
     if not hid or not aid:
         raise ValueError("ESPN 搜不到球队「%s」或「%s」" % (home_en, away_en))
-    with ThreadPoolExecutor(max_workers=2) as ex:
-        fh = ex.submit(_core_events, hid, refresh)
-        fa = ex.submit(_core_events, aid, refresh)
-        ev_h = fh.result()
-        ev_a = fa.result()
+    if ev_h is None or ev_a is None:
+        with ThreadPoolExecutor(max_workers=2) as ex:
+            fh = ex.submit(_core_events, hid, refresh)
+            fa = ex.submit(_core_events, aid, refresh)
+            if ev_h is None:
+                ev_h = fh.result()
+            if ev_a is None:
+                ev_a = fa.result()
     set_a = {e["id"] for e in ev_a}
     ids = [e["id"] for e in ev_h if e["id"] in set_a]
     if not ids:
@@ -1527,7 +1537,7 @@ def _block_from_roster(team_info, roster_map):
     }
 
 
-def _recent_block(team_info, refresh=False):
+def _recent_block(team_info, refresh=False, roster_map=None):
     """常规首发兜底：优先取最近 2 场已赛比赛的真实首发，否则按名单估算。"""
     tid = str((team_info or {}).get("id") or "").strip()
     if not tid or not tid.isdigit():
@@ -1541,10 +1551,11 @@ def _recent_block(team_info, refresh=False):
         if hit is not None and hit[1]:
             _cache_put(key, hit[1])
             return hit[1]
-    try:
-        roster_map = _team_roster(team_info, refresh)
-    except Exception:
-        roster_map = {}
+    if roster_map is None:
+        try:
+            roster_map = _team_roster(team_info, refresh)
+        except Exception:
+            roster_map = {}
     try:
         evs = _schedule_events(tid, None, refresh)
     except Exception:
@@ -1745,9 +1756,15 @@ def _intel_build(home_cn, away_cn, refresh=False):
         f_ae = ex.submit(_core_events, at["id"], refresh)
         h_roster = _safe_result(f_hr, {}) or {}
         a_roster = _safe_result(f_ar, {}) or {}
-        _safe_result(f_he)
-        _safe_result(f_ae)
-    ev = _find_event(ht, at, home_en, away_en, refresh)
+        try:
+            ev_h = f_he.result()
+        except Exception:
+            ev_h = None
+        try:
+            ev_a = f_ae.result()
+        except Exception:
+            ev_a = None
+    ev = _find_event(ht, at, home_en, away_en, refresh, ev_h, ev_a)
     eid = ev["id"]
     sm = ev["summary"]
     # 开赛前后 4 小时内刷一次摘要：拿最新首发（官方公布后）与红牌 / 点球事件
@@ -1767,8 +1784,8 @@ def _intel_build(home_cn, away_cn, refresh=False):
         fallback = None
     else:
         with ThreadPoolExecutor(max_workers=2) as ex:
-            fhb = ex.submit(_recent_block, ht, refresh) if home_block is None else None
-            fab = ex.submit(_recent_block, at, refresh) if away_block is None else None
+            fhb = ex.submit(_recent_block, ht, refresh, h_roster or None) if home_block is None else None
+            fab = ex.submit(_recent_block, at, refresh, a_roster or None) if away_block is None else None
             if fhb is not None:
                 home_block = _safe_result(fhb)
             if fab is not None:
