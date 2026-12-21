@@ -1,0 +1,101 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>足球赛前概率预测系统</title>
+<meta name="description" content="吴道仁（WDR）· 足球赛前概率预测系统">
+<style>
+:root{--navy:#16232F;--body:#2A3138;--grey:#68737E;--line:#E3EAF1;--bg:#F6F8FB;--blue:#2C6D9E;--green:#2A6459;--gold:#9A7B4F}
+*{box-sizing:border-box;margin:0;padding:0}
+body{font-family:system-ui,-apple-system,"Segoe UI","Microsoft YaHei",sans-serif;background:var(--bg);color:var(--body);line-height:1.75;-webkit-font-smoothing:antialiased}
+a{color:var(--blue);text-decoration:none}
+.wrap{max-width:1080px;margin:0 auto;padding:0 24px}
+.hero{background:linear-gradient(135deg,#16232F 0%,#1E3547 55%,#254A5C 100%);color:#fff;padding:64px 0 56px;position:relative;overflow:hidden}
+.hero:after{content:"";position:absolute;inset:0;background-image:repeating-linear-gradient(90deg,rgba(255,255,255,.045) 0 1px,transparent 1px 56px),repeating-linear-gradient(0deg,rgba(255,255,255,.045) 0 1px,transparent 1px 56px);pointer-events:none}
+.hero .wrap{position:relative;z-index:1}
+.tagline{font-size:12px;letter-spacing:3px;color:#8FB6C9;text-transform:uppercase;margin-bottom:14px}
+h1{font-size:40px;line-height:1.2;letter-spacing:-.5px;font-weight:700}
+h1 .accent{color:#7FC8E8}
+.hero p.lead{margin-top:16px;font-size:15.5px;color:#CBD9E2;max-width:760px}
+.chips{display:flex;flex-wrap:wrap;gap:8px;margin-top:22px}
+.chip{font-size:12.5px;padding:5px 12px;border:1px solid rgba(255,255,255,.22);border-radius:999px;color:#DCE7EE;background:rgba(255,255,255,.06)}
+.btns{display:flex;flex-wrap:wrap;gap:12px;margin-top:28px}
+.btn{display:inline-block;padding:10px 20px;border-radius:8px;font-size:14px;font-weight:600;border:1px solid rgba(255,255,255,.28);color:#fff;transition:.18s}
+.btn:hover{background:rgba(255,255,255,.12)}
+.btn.primary{background:#2C6D9E;border-color:#2C6D9E}
+.btn.primary:hover{background:#357FB5}
+.stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:1px;background:var(--line);border:1px solid var(--line);border-radius:12px;overflow:hidden;margin:-34px 0 0;position:relative;z-index:2;box-shadow:0 10px 30px rgba(22,35,47,.07)}
+.stat{background:#fff;padding:20px 22px}
+.stat b{display:block;font-size:26px;color:var(--navy);letter-spacing:-.4px}
+.stat span{font-size:12.5px;color:var(--grey)}
+section{padding:52px 0 8px}
+h2{font-size:21px;color:var(--navy);font-weight:700;letter-spacing:.3px;display:flex;align-items:center;gap:10px;margin-bottom:6px}
+h2:before{content:"";width:4px;height:20px;background:var(--blue);border-radius:2px}
+h2 em{font-style:normal;font-size:12px;color:#A9B7C4;letter-spacing:2px;font-weight:500;margin-left:auto;text-transform:uppercase}
+.sub{color:var(--grey);font-size:14px;margin:8px 0 22px}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(320px,1fr));gap:18px}
+.card{background:#fff;border:1px solid var(--line);border-radius:12px;padding:22px 22px 20px;transition:.18s;display:flex;flex-direction:column}
+.card:hover{box-shadow:0 12px 28px rgba(22,35,47,.09);transform:translateY(-2px);border-color:#D3DFEA}
+.card .k{font-size:11.5px;letter-spacing:2px;color:#9BAAB8;text-transform:uppercase}
+.card h3{font-size:17px;color:var(--navy);margin:6px 0 8px;line-height:1.45}
+.card p{font-size:13.5px;color:var(--grey);flex:1}
+.card .links{margin-top:14px;display:flex;gap:14px;font-size:13px;font-weight:600}
+.card .links a:last-child{color:var(--grey);font-weight:500}
+.rows{background:#fff;border:1px solid var(--line);border-radius:12px;overflow:hidden}
+.row{display:flex;align-items:baseline;gap:14px;padding:13px 20px;border-top:1px solid #F0F4F8;font-size:14px}
+.row:first-child{border-top:0}
+.row b{color:var(--navy);font-weight:600;min-width:190px}
+.row span{color:var(--grey);font-size:13px;flex:1}
+.row a{font-size:12.5px;white-space:nowrap}
+.two{display:grid;grid-template-columns:1.15fr .85fr;gap:26px}
+@media(max-width:820px){.two{grid-template-columns:1fr}h1{font-size:30px}}
+.note{background:#FBFCFE;border:1px solid var(--line);border-left:3px solid var(--blue);border-radius:0 10px 10px 0;padding:16px 18px;font-size:13.5px;color:#4A5663}
+.ol{counter-reset:s;list-style:none}
+.ol li{counter-increment:s;position:relative;padding:0 0 18px 44px;font-size:14px}
+.ol li:before{content:counter(s,decimal-leading-zero);position:absolute;left:0;top:1px;width:30px;height:30px;border-radius:8px;background:#EEF3F8;color:var(--blue);font-size:12px;font-weight:700;display:flex;align-items:center;justify-content:center}
+.ol li b{color:var(--navy);display:block;font-size:14.5px;margin-bottom:2px}
+.ol li p{color:var(--grey);font-size:13.5px}
+.shots{display:grid;grid-template-columns:repeat(auto-fill,minmax(260px,1fr));gap:14px}
+.shots img{width:100%;border-radius:10px;border:1px solid var(--line);background:#fff}
+.shots figure{background:#fff;border:1px solid var(--line);border-radius:10px;padding:8px}
+.shots figcaption{font-size:12px;color:var(--grey);padding:6px 4px 2px}
+.demo-gif{width:100%;border-radius:12px;border:1px solid var(--line);background:#fff;display:block}
+pre{background:#16232F;color:#D6E4EE;padding:16px 18px;border-radius:10px;overflow-x:auto;font-size:12.8px;line-height:1.7;font-family:ui-monospace,Consolas,monospace}
+code{font-family:ui-monospace,Consolas,monospace;background:#EEF3F8;padding:1px 5px;border-radius:4px;font-size:12.8px;color:#2C6D9E}
+.kv{display:grid;grid-template-columns:120px 1fr;gap:8px 16px;font-size:13.5px}
+.kv dt{color:#93A3B2}
+.kv dd{color:var(--body)}
+footer{border-top:1px solid var(--line);margin-top:56px;padding:26px 0 40px;color:#93A3B2;font-size:12.5px}
+footer .wrap{display:flex;justify-content:space-between;gap:16px;flex-wrap:wrap}
+.badge{display:inline-block;font-size:11.5px;padding:2px 9px;border-radius:999px;background:#EAF3EF;color:#2A6459;border:1px solid #CFE4DC;margin-left:8px;vertical-align:2px}
+.badge.warn{background:#FBF3E7;color:#8A6634;border-color:#EBDCC2}
+</style>
+</head>
+<body>
+
+<header class="hero"><div class="wrap">
+  <div class="tagline">Football Match Prediction</div>
+  <h1>足球赛前概率预测系统</h1>
+  <p class="lead">同类工具的胜平负与比分由两个独立模型产出，常出现「主胜概率四成、比分却预测 0:2」这种自相矛盾。本项目先把五类玩法统一到一套进球期望上，再让大模型只做调度与解释，不参与数值计算。</p>
+  <div class="chips"><span class="chip">Python 标准库</span><span class="chip">LangGraph</span><span class="chip">AutoGen</span><span class="chip">BM25 / RAG</span><span class="chip">function calling</span><span class="chip">NDJSON 流式</span><span class="chip">原生 JavaScript</span></div>
+  <div class="btns">
+    <a class="btn primary" href="#demo">查看演示</a>
+    <a class="btn" href="https://github.com/W472/football-match-prediction" target="_blank" rel="noopener">源代码</a>
+    <a class="btn" href="https://w472.github.io/">← 返回主页</a>
+  </div>
+</div></header>
+<div class="wrap"><div class="stats"><div class="stat"><b>0.9878</b><span>1X2 对数损失</span></div><div class="stat"><b>1.0986</b><span>基线（永远猜主队）</span></div><div class="stat"><b>2580</b><span>场比赛 / 781 支球队</span></div><div class="stat"><b>1290</b><span>场时间前向验证</span></div><div class="stat"><b>11</b><span>个工具函数</span></div></div></div>
+<main class="wrap">
+  <section><h2>解决什么问题<em>Problem</em></h2><p class="sub">预测类工具的通病是多任务不一致：胜负、比分、大小球分别建模，各自最优但互相打架。根因不是模型精度不够，而是多任务之间缺少共享中间量。</p></section>
+  <section><h2>怎么做的<em>Approach</em></h2><ol class="ol"><li><b>统一中间量</b><p>以主客队进球期望 λ 作为唯一中间层，泊松回归拟合，岭惩罚 MAP 收缩把小样本球队的估计拉回联赛均值。</p></li><li><b>五路融合</b><p>市场专家做温度缩放与偏置线性校准；融合权重限制在 0.2–0.8，且只有在验证集上改善 0.2%/0.3% 才启用，避免单模型信号被噪声淹没。</p></li><li><b>时间前向验证</b><p>按时间切分、不做随机打乱：1290 场赛前可见样本，1X2 对数损失 0.9878，对基线 1.0986。</p></li><li><b>大模型只做调度</b><p>11 个工具覆盖数据查询、概率计算与规则检索；状态图固定为检索、生成、审校三段，单点异常不阻断主流程。</p></li></ol></section>
+  
+  <section id="demo"><h2>演示<em>Demo</em></h2><img class="demo-gif" src="demo.gif" alt="足球预测系统演示录屏"><p class="sub" style="margin-top:12px">演示录屏：从赛程查询到概率输出与解释，全程本地计算，无需联网调用模型。</p></section>
+  <section><h2>本地运行<em>Run</em></h2><pre>git clone https://github.com/W472/football-match-prediction.git
+cd football-match-prediction
+python web/server.py    # 标准库实现，无需安装依赖
+# 打开 http://localhost:8000</pre></section>
+</main>
+<footer><div class="wrap"><span>吴道仁 WDR · 贵州黔南科技学院 计算机科学与技术 · 2027 届</span><span><a href="https://w472.github.io/">← 返回主页</a></span></div></footer>
+</body>
+</html>
