@@ -78,22 +78,50 @@ footer .wrap{display:flex;justify-content:space-between;gap:16px;flex-wrap:wrap}
   <div class="tagline">Football Match Prediction</div>
   <h1>足球赛前概率预测系统</h1>
   <p class="lead">同类工具的胜平负与比分由两个独立模型产出，常出现「主胜概率四成、比分却预测 0:2」这种自相矛盾。本项目先把五类玩法统一到一套进球期望上，再让大模型只做调度与解释，不参与数值计算。</p>
-  <div class="chips"><span class="chip">Python 标准库</span><span class="chip">LangGraph</span><span class="chip">AutoGen</span><span class="chip">BM25 / RAG</span><span class="chip">function calling</span><span class="chip">NDJSON 流式</span><span class="chip">原生 JavaScript</span></div>
+  <div class="chips"><span class="chip">Python 标准库</span><span class="chip">LangGraph</span><span class="chip">LangChain LCEL</span><span class="chip">AutoGen</span><span class="chip">BM25F / RAG</span><span class="chip">多模态图片理解</span><span class="chip">function calling</span><span class="chip">NDJSON 流式</span><span class="chip">原生 JavaScript</span></div>
   <div class="btns">
     <a class="btn primary" href="#demo">查看演示</a>
     <a class="btn" href="https://github.com/W472/football-match-prediction" target="_blank" rel="noopener">源代码</a>
     <a class="btn" href="https://w472.github.io/">← 返回主页</a>
   </div>
 </div></header>
-<div class="wrap"><div class="stats"><div class="stat"><b>0.9878</b><span>1X2 对数损失</span></div><div class="stat"><b>1.0986</b><span>基线（永远猜主队）</span></div><div class="stat"><b>2580</b><span>场比赛 / 781 支球队</span></div><div class="stat"><b>1290</b><span>场时间前向验证</span></div><div class="stat"><b>11</b><span>个工具函数</span></div></div></div>
+<div class="wrap"><div class="stats"><div class="stat"><b>0.9878</b><span>1X2 对数损失</span></div><div class="stat"><b>1.0986</b><span>基线（永远猜主队）</span></div><div class="stat"><b>3451</b><span>场比赛 / 1013 支球队</span></div><div class="stat"><b>1290</b><span>场时间前向验证</span></div><div class="stat"><b>15</b><span>个工具函数</span></div><div class="stat"><b>57</b><span>条 AI 术语库</span></div></div></div>
 <main class="wrap">
   <section><h2>解决什么问题<em>Problem</em></h2><p class="sub">预测类工具的通病是多任务不一致：胜负、比分、大小球分别建模，各自最优但互相打架。根因不是模型精度不够，而是多任务之间缺少共享中间量。</p></section>
-  <section><h2>怎么做的<em>Approach</em></h2><ol class="ol"><li><b>统一中间量</b><p>以主客队进球期望 λ 作为唯一中间层，泊松回归拟合，岭惩罚 MAP 收缩把小样本球队的估计拉回联赛均值。</p></li><li><b>五路融合</b><p>市场专家做温度缩放与偏置线性校准；融合权重限制在 0.2–0.8，且只有在验证集上改善 0.2%/0.3% 才启用，避免单模型信号被噪声淹没。</p></li><li><b>时间前向验证</b><p>按时间切分、不做随机打乱：1290 场赛前可见样本，1X2 对数损失 0.9878，对基线 1.0986。</p></li><li><b>大模型只做调度</b><p>11 个工具覆盖数据查询、概率计算与规则检索；状态图固定为检索、生成、审校三段，单点异常不阻断主流程。</p></li></ol></section>
-  
-  <section id="demo"><h2>演示<em>Demo</em></h2><img class="demo-gif" src="demo.gif" alt="足球预测系统演示录屏"><p class="sub" style="margin-top:12px">演示录屏：从赛程查询到概率输出与解释，全程本地计算，无需联网调用模型。</p></section>
+
+  <section><h2>怎么做的<em>Approach</em></h2><ol class="ol">
+    <li><b>统一中间量</b><p>以主客队进球期望 λ 作为唯一中间层，泊松回归拟合，岭惩罚 MAP 收缩把小样本球队的估计拉回联赛均值。</p></li>
+    <li><b>五路融合</b><p>市场专家做温度缩放与偏置线性校准；融合权重限制在 0.2–0.8，且只有在验证集上改善 0.2%/0.3% 才启用，避免单模型信号被噪声淹没。</p></li>
+    <li><b>时间前向验证</b><p>按时间切分、不做随机打乱：1290 场赛前可见样本（训练 967 / 验证 323），1X2 对数损失 0.9878，对基线 1.0986。</p></li>
+    <li><b>大模型只做调度</b><p>15 个工具覆盖数据查询、概率计算与规则检索；状态图固定为检索、生成、审校三段，单点异常不阻断主流程。</p></li>
+  </ol></section>
+
+  <section><h2>AI 工程层<em>LLM Stack</em></h2>
+    <p class="sub">助手能力不靠堆提示词，而靠可替换的编排组件与可探测的降级路径：依赖缺失时自动退回纯标准库实现，功能不中断。</p>
+    <div class="rows">
+      <div class="row"><b>LangChain LCEL 编排</b><span>ChatPromptTemplate → RunnableLambda → StrOutputParser 组成可组合链；自写 FootballKBRetriever(BaseRetriever) 适配本地 BM25F 检索，缺 langchain-core 时自动降级。</span></div>
+      <div class="row"><b>提示词模板工程</b><span>模板带 id、名称、版本、分类、变量说明与示例；支持 {变量} 安全渲染与 {{ }} 转义，附字数与 Token 估算，纯标准库实现。</span></div>
+      <div class="row"><b>多模态图片理解</b><span>只接受 data URL 形式的 PNG/JPEG/WEBP/GIF，校验大小、数量与文件魔数，Pillow 可选压缩后交视觉模型转述，再注入对话上下文。</span></div>
+      <div class="row"><b>AI 术语库（第 15 个工具）</b><span>57 条术语覆盖 RAG、Agent、LangChain、多模态、评测等分类，每条含中文名、英文名、别名、定义、在本系统中的应用与相关术语，页面抽屉可直接查看。</span></div>
+      <div class="row"><b>评测与治理</b><span>Bootstrap 95% 置信区间、Diebold-Mariano 显著性检验、ECE 校准与月度稳定性；本地模型注册表记录版本、Champion 标记与数据指纹，漂移报告分数据、性能、校准三类。</span></div>
+    </div>
+  </section>
+
+  <section id="demo"><h2>演示<em>Demo</em></h2><img class="demo-gif" src="demo.gif" alt="足球预测系统演示录屏"><p class="sub" style="margin-top:12px">演示录屏：从赛程查询到概率输出与解释，全程本地计算。</p></section>
+
+  <section><h2>放弃的方向<em>What We Dropped</em></h2>
+    <p class="sub">四个看起来合理的特征，样本外检验全部打平或更差，一律没有进模型；红牌预测 AUC 仅 0.524，只保留展示层提示。用数据否掉一个方向，比多加一个功能更难。</p>
+    <div class="rows">
+      <div class="row"><b>近期状态加权</b><span>0.9836 对基线 0.9837，差异在噪声内。</span></div>
+      <div class="row"><b>赛程密度</b><span>验证段反而差 2.9%。</span></div>
+      <div class="row"><b>跨赛季降权</b><span>衰减系数越小越差，说明历史样本仍有信息。</span></div>
+      <div class="row"><b>换帅断点</b><span>所有降权方案均劣于不处理。</span></div>
+    </div>
+  </section>
+
   <section><h2>本地运行<em>Run</em></h2><pre>git clone https://github.com/W472/football-match-prediction.git
 cd football-match-prediction
-python web/server.py    # 标准库实现，无需安装依赖
+python web_server.py    # 标准库实现，无需安装依赖
 # 打开 http://localhost:8000</pre></section>
 </main>
 <footer><div class="wrap"><span>吴道仁 WDR · 贵州黔南科技学院 计算机科学与技术 · 2027 届</span><span><a href="https://w472.github.io/">← 返回主页</a></span></div></footer>
