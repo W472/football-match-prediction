@@ -256,6 +256,138 @@ class AgentGraphTest(unittest.TestCase):
             with self.assertRaises(llm_agent.LLMError):
                 agent_graph.resolve_engine("autogen")
 
+    # ---------------- 意图规划 / 质量自检 ----------------
+    def test_build_plan_intents(self):
+        cases = [
+            ("模型回测准不准", "model_performance"),
+            ("模型统计上显著吗", "model_benchmark"),
+            ("给我看看 1X2 对数损失的 95% 置信区间", "model_benchmark"),
+            ("模型有没有漂移", "model_drift"),
+            ("做一次模型健康检查", "model_drift"),
+            ("曼城这场伤停和首发怎么样", "match_intel"),
+            ("英超射手榜前 10 名", "players"),
+            ("请列出英超积分榜前 10 名", "standings"),
+            ("对阵表里接下来有哪些比赛", "fixtures"),
+            ("对比一下曼城和阿森纳", "team_compare"),
+            ("帮我概览一下系统数据有多少场比赛", "data_overview"),
+            ("曼城 vs 阿森纳", "match_analysis"),
+            ("公平赔率怎么算？", "knowledge"),
+            ("曼城的实力和近况", "team_profile"),
+            ("什么是 RAG", "ai_glossary"),
+            ("解释一下 LangChain LCEL", "ai_glossary"),
+            ("提示词工程是什么", "ai_glossary"),
+        ]
+        for q, intent in cases:
+            plan = agent_graph.build_plan(q)
+            self.assertEqual(plan["intent"], intent, q)
+            self.assertEqual(agent_graph.classify_intent(q), intent)
+            for key in ("intent", "label", "steps", "tools", "useRag",
+                        "source", "confidence"):
+                self.assertIn(key, plan)
+            self.assertTrue(plan["steps"])
+            self.assertEqual(plan["source"], "rule")
+        ctx_plan = agent_graph.build_plan("这个怎么弄", {"home": "曼城", "away": "阿森纳"})
+        self.assertEqual(ctx_plan["intent"], "match_analysis")
+        self.assertEqual(ctx_plan["source"], "context")
+        gen = agent_graph.build_plan("你好")
+        self.assertEqual(gen["intent"], "general")
+        self.assertEqual(gen["source"], "fallback")
+        self.assertEqual(agent_graph.build_plan(None)["intent"], "general")
+
+    def test_new_model_intent_plans(self):
+        bench = agent_graph.build_plan("模型统计上显著吗")
+        self.assertEqual(bench["intent"], "model_benchmark")
+        self.assertEqual(bench["label"], "模型统计评测")
+        self.assertIn("get_model_benchmark", bench["tools"])
+        self.assertTrue(bench["useRag"])
+        drift = agent_graph.build_plan("模型有没有漂移")
+        self.assertEqual(drift["intent"], "model_drift")
+        self.assertEqual(drift["label"], "模型漂移监控")
+        self.assertIn("get_model_drift", drift["tools"])
+        self.assertTrue(drift["useRag"])
+
+    def test_ai_glossary_intent_plan(self):
+        plan = agent_graph.build_plan("解释一下多模态")
+        self.assertEqual(plan["intent"], "ai_glossary")
+        self.assertEqual(plan["label"], "AI 名词解释")
+        self.assertIn("explain_ai_term", plan["tools"])
+        self.assertIn("search_knowledge_base", plan["tools"])
+        self.assertTrue(plan["useRag"])
+        self.assertEqual(plan["source"], "rule")
+        self.assertTrue(plan["steps"])
+        for q in ("什么是 RAG", "解释一下 LangChain LCEL", "提示词工程是什么"):
+            self.assertEqual(agent_graph.build_plan(q)["intent"], "ai_glossary", q)
+        # 新增的 AI 名词解释意图不抢占既有意图
+        self.assertEqual(agent_graph.build_plan("模型有没有漂移")["intent"],
+                         "model_drift")
+        self.assertEqual(agent_graph.build_plan("公平赔率怎么算？")["intent"],
+                         "knowledge")
+        self.assertEqual(agent_graph.build_plan("曼城 vs 阿森纳")["intent"],
+                         "match_analysis")
+
+    def test_plan_and_quality_events(self):
+        res, events, agent, m_rag, m_agent = self._run(
+            messages=[{"role": "user", "content": "公平赔率怎么算？"}],
+            cfg=make_cfg(engine="builtin"))
+        types = [e["type"] for e in events]
+        self.assertEqual(types[0], "workflow_start")
+        self.assertEqual(types[1], "plan")
+        self.assertLess(types.index("plan"), types.index("rag_start"))
+        self.assertLess(types.index("quality"), types.index("final"))
+        self.assertEqual(events[0]["intent"], "knowledge")
+        self.assertEqual(events[0]["plan"]["intent"], "knowledge")
+        self.assertEqual(events[1]["plan"]["intent"], "knowledge")
+        self.assertEqual(res["intent"], "knowledge")
+        self.assertEqual(res["plan"]["label"], "模型口径 / 使用说明")
+        self.assertEqual(res["quality"]["intent"], "knowledge")
+        self.assertTrue(res["quality"]["ok"])
+        self.assertEqual(res["quality"]["score"], 100)
+        self.assertEqual(res["quality"]["issues"], [])
+        self.assertIn("checks", res["quality"])
+        # 计划通过 config 的 _plan 私钥传给 agent 系统提示词
+        self.assertEqual(agent.calls[0]["config"]["_plan"]["intent"], "knowledge")
+        # 不修改调用方传入的原配置字典
+        cfg = make_cfg(engine="builtin")
+        self._run(cfg=cfg)
+        self.assertNotIn("_plan", cfg)
+        final = events[-1]
+        self.assertEqual(final["plan"]["intent"], "knowledge")
+        self.assertEqual(final["quality"]["score"], 100)
+
+    def test_quality_check_flags(self):
+        q = agent_graph._quality_check("主队大概率获胜", [],
+                                       plan={"intent": "match_analysis"})
+        codes = [x["code"] for x in q["issues"]]
+        self.assertIn("no_tool", codes)
+        self.assertIn("no_risk_note", codes)
+        self.assertTrue(q["ok"])
+        self.assertLess(q["score"], 100)
+
+        q2 = agent_graph._quality_check("", [], plan={"intent": "general"})
+        self.assertFalse(q2["ok"])
+        self.assertIn("empty_answer", [x["code"] for x in q2["issues"]])
+
+        q3 = agent_graph._quality_check(
+            "结论 [来源: 模型口径] 仅供参考，不构成投注建议",
+            [{"name": "get_model_performance", "ok": False}],
+            plan={"intent": "knowledge"},
+            review={"engine": "autogen", "ok": False}, truncated=True)
+        codes3 = [x["code"] for x in q3["issues"]]
+        self.assertEqual(sorted(codes3), ["review_failed", "tool_failed", "truncated"])
+        self.assertEqual(q3["checks"]["toolFailures"], 1)
+        self.assertTrue(q3["checks"]["hasCitation"])
+        self.assertTrue(q3["checks"]["hasRiskNote"])
+
+    def test_quality_check_no_citation_issue(self):
+        fake = FakeAgent(content="公平赔率就是 1 除以概率。", trace=[])
+        res, events, agent, m_rag, m_agent = self._run(fake_agent=fake)
+        self.assertEqual(res["intent"], "knowledge")
+        codes = [x["code"] for x in res["quality"]["issues"]]
+        self.assertEqual(codes, ["no_citation"])
+        self.assertEqual(res["quality"]["score"], 92)
+        quality_ev = next(e for e in events if e["type"] == "quality")
+        self.assertEqual(quality_ev["quality"]["score"], 92)
+
     def test_langgraph_engine_when_ready(self):
         if not agent_graph.langgraph_status().get("ready"):
             self.skipTest("未安装 langgraph")
@@ -387,6 +519,23 @@ class AgentGraphTest(unittest.TestCase):
         self.assertEqual(st["default_engine"], "langgraph")
         self.assertEqual(len(st["engines"]), 4)
         self.assertIn("LangGraph", st["architecture"])
+        self.assertIn("LangChain", st["architecture"])
+        self.assertIn("multimodal", st["architecture"])
+        self.assertEqual(st["tools"], 15)
+        self.assertEqual(st["intents"], 14)
+        self.assertIn("ready", st["langchain"])
+        self.assertEqual(st["langchain"]["framework"],
+                         "LangChain LCEL (langchain-core)")
+        self.assertTrue(st["multimodal"]["ready"])
+        self.assertEqual(st["multimodal"]["maxImages"], 4)
+        self.assertEqual(st["prompts"]["templates"], 10)
+        self.assertEqual(st["prompts"]["libraryVersion"], "prompt-lib-v1")
+        self.assertEqual(st["prompts"]["promptVersion"],
+                         llm_agent.PROMPT_VERSION)
+        self.assertEqual(len(st["prompts"]["categories"]), 5)
+        self.assertEqual(st["glossary"]["total"], 57)
+        self.assertEqual(len(st["glossary"]["categories"]), 8)
+        self.assertEqual(st["glossary"]["tool"], "explain_ai_term")
 
         lg_missing = {"installed": False, "ready": False, "version": "", "error": "x"}
         with mock.patch.object(agent_graph, "langgraph_status", return_value=lg_missing), \

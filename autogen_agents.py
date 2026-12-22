@@ -18,6 +18,7 @@ import threading
 import time
 
 import llm_agent
+import prompt_templates
 
 MAX_EVIDENCE_CHARS = 7000
 MAX_KB_CHARS = 3000
@@ -32,8 +33,12 @@ def _pkg_version(*names):
     return ""
 
 
-def status():
-    """检查 AutoGen 可选依赖是否可用（不联网）。"""
+_STATUS_CACHE = None
+_STATUS_LOCK = threading.Lock()
+
+
+def _probe_status():
+    """真实导入 AutoGen 依赖并返回状态（首次调用耗时数秒，由 prewarm 后台预热）。"""
     result = {
         "installed": False,
         "ready": False,
@@ -53,6 +58,40 @@ def status():
         result["installed"] = bool(result["version"])
         result["error"] = "%s: %s" % (e.__class__.__name__, str(e)[:180])
     return result
+
+
+def status(light=False):
+    """检查 AutoGen 可选依赖是否可用（不联网）。
+
+    真实导入结果缓存在进程内，避免每次状态查询都重复 import 拖慢接口。
+    light=True 不触发真实导入：有缓存用缓存，没有则只查包元数据，
+    供 /api/ai/status 等展示接口使用，保证首次访问也不会被 import 阻塞。
+    """
+    global _STATUS_CACHE
+    cached = _STATUS_CACHE
+    if cached is not None:
+        return dict(cached)
+    if light:
+        version = _pkg_version("autogen-agentchat", "autogen_agentchat")
+        return {
+            "installed": bool(version),
+            "ready": False,
+            "version": version,
+            "framework": "AutoGen AgentChat AssistantAgent",
+            "error": "",
+        }
+    with _STATUS_LOCK:
+        if _STATUS_CACHE is None:
+            _STATUS_CACHE = _probe_status()
+        return dict(_STATUS_CACHE)
+
+
+def prewarm():
+    """服务启动时后台调用：提前完成 AutoGen 依赖导入并填充状态缓存。"""
+    try:
+        return status()
+    except Exception:
+        return None
 
 
 def _openai_base_url(base_url):
@@ -171,35 +210,45 @@ def _trace_evidence(trace):
     return "\n".join(rows) or "（本轮没有调用本地工具）"
 
 
-def _build_prompt(question, draft, evidence, kb_context):
-    parts = [
-        "请审校下面这份足球分析助手的草稿回答，直接输出修订后的最终回答。",
-        "【用户问题】\n" + str(question or "")[:1500],
-        "【本地工具证据（唯一实时数据来源）】\n" + str(evidence or "")[:MAX_EVIDENCE_CHARS],
-    ]
-    if str(kb_context or "").strip():
-        parts.append("【知识库资料（方法论/口径参考）】\n"
-                     + str(kb_context).strip()[:MAX_KB_CHARS])
-    parts.append("【待审校草稿】\n" + str(draft or "")[:9000])
-    parts.append(
-        "【审校要求】\n"
-        "1. 只输出最终中文 Markdown 回答本身，不要写“审校通过”“修订版”等前后缀。\n"
-        "2. 不得编造新数字、球队、比赛或工具未返回的信息；概率、赔率、比分、积分等必须与工具证据一致，"
-        "证据冲突时以工具证据为准。\n"
-        "3. 草稿若遗漏了用户问题的关键部分，用证据补齐；若草稿已经准确完整，可基本保持原样，不要为改而改。\n"
-        "4. 若草稿引用了知识库口径，保留或补充 [来源: 文档标题] 形式的引用。\n"
-        "5. 保留必要的风险提示：足球是概率事件、没有稳赢、不构成投注建议。"
-    )
-    return "\n\n".join(parts)
+def _plan_lines(plan):
+    """把编排层的意图/计划摘要格式化为审校提示的一段文本。"""
+    if not isinstance(plan, dict):
+        return ""
+    label = str(plan.get("label") or plan.get("intent") or "").strip()
+    steps = [str(x).strip() for x in (plan.get("steps") or []) if str(x).strip()]
+    tools = [str(x).strip() for x in (plan.get("tools") or []) if str(x).strip()]
+    if not label and not steps and not tools:
+        return ""
+    lines = []
+    if label:
+        lines.append("意图：" + label)
+    if tools:
+        lines.append("建议工具：" + "、".join(tools))
+    for i, s in enumerate(steps[:6], 1):
+        lines.append("%d. %s" % (i, s))
+    return "\n".join(lines)[:1200]
 
 
-REVIEW_SYSTEM_MESSAGE = (
-    "你是足球数据分析系统的独立审校智能体，负责核对草稿与本地工具证据、知识库口径的一致性，"
-    "修正错误或遗漏，并输出最终中文 Markdown 回答。只依据给定证据，不编造数据。"
-)
+def _build_prompt(question, draft, evidence, kb_context, plan=None):
+    sections = []
+    kb = str(kb_context or "").strip()
+    if kb:
+        sections.append("【知识库资料（方法论/口径参考）】\n" + kb[:MAX_KB_CHARS])
+    plan_txt = _plan_lines(plan)
+    if plan_txt:
+        sections.append("【本轮分析计划与关注点】\n" + plan_txt)
+    return prompt_templates.render("review_task", {
+        "question": str(question or "")[:1500],
+        "evidence": str(evidence or "")[:MAX_EVIDENCE_CHARS],
+        "kb_plan_sections": "".join(s + "\n\n" for s in sections),
+        "draft": str(draft or "")[:9000],
+    })
 
 
-def review_answer(question, draft, trace=None, kb_context="", config=None):
+REVIEW_SYSTEM_MESSAGE = prompt_templates.render("review_system")
+
+
+def review_answer(question, draft, trace=None, kb_context="", config=None, plan=None):
     """调用 AutoGen 审校智能体；失败时返回原草稿并标注错误。"""
     cfg = config or llm_agent.load_config()
     draft = str(draft or "").strip()
@@ -214,7 +263,7 @@ def review_answer(question, draft, trace=None, kb_context="", config=None):
                 "ms": int(round((time.time() - t0) * 1000)),
                 "model": model, "error": st.get("error") or "AutoGen 可选依赖未安装"}
     evidence = _trace_evidence(trace)
-    task = _build_prompt(question, draft, evidence, kb_context)
+    task = _build_prompt(question, draft, evidence, kb_context, plan=plan)
     try:
         answer = _run_autogen_task(cfg, REVIEW_SYSTEM_MESSAGE, task)
         answer = str(answer or "").strip()

@@ -128,6 +128,36 @@ class AutogenAgentsTest(unittest.TestCase):
         with_kb = autogen_agents._build_prompt("问题Q", "草稿D", "证据E", "知识K")
         self.assertIn("【知识库资料（方法论/口径参考）】\n知识K", with_kb)
 
+    def test_build_prompt_with_plan(self):
+        plan = {"intent": "match_analysis", "label": "比赛建模分析",
+                "steps": ["确认对阵", "调用 analyze_match", "给出结论"],
+                "tools": ["analyze_match", "get_match_intel"]}
+        out = autogen_agents._build_prompt("q", "d", "e", "", plan=plan)
+        self.assertIn("【本轮分析计划与关注点】", out)
+        self.assertIn("意图：比赛建模分析", out)
+        self.assertIn("建议工具：analyze_match、get_match_intel", out)
+        self.assertIn("1. 确认对阵", out)
+        self.assertLess(out.index("【本轮分析计划与关注点】"),
+                        out.index("【待审校草稿】"))
+        plain = autogen_agents._build_prompt("q", "d", "e", "")
+        self.assertNotIn("【本轮分析计划与关注点】", plain)
+        self.assertEqual(autogen_agents._plan_lines(None), "")
+        self.assertEqual(autogen_agents._plan_lines({}), "")
+
+    def test_review_answer_passes_plan(self):
+        plan = {"intent": "match_analysis", "label": "比赛建模分析",
+                "steps": ["确认对阵"], "tools": ["analyze_match"]}
+        ready = {"ready": True, "error": ""}
+        with mock.patch.object(autogen_agents, "status", return_value=ready), \
+                mock.patch.object(autogen_agents, "_run_autogen_task",
+                                  return_value="修订稿") as m_task:
+            out = autogen_agents.review_answer("问题", "草稿",
+                                               config={"model": "m1"}, plan=plan)
+        self.assertTrue(out["ok"])
+        task = m_task.call_args[0][2]
+        self.assertIn("【本轮分析计划与关注点】", task)
+        self.assertIn("比赛建模分析", task)
+
     def test_review_answer_empty_draft(self):
         out = autogen_agents.review_answer("q", "   ", config={"model": "m1"})
         self.assertFalse(out["ok"])

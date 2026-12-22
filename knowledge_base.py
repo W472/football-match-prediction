@@ -5,7 +5,7 @@
 ---------------------------------------------------------------------
 - 文档来源：知识库/ 下的 Markdown / TXT（可增删改），以及项目 README.md（只读）
 - 文档切分：按 Markdown 标题层级分节，再按段落聚合 / 长段重叠滑窗
-- 检索：BM25（CJK 双字切分 + 英文/数字词）+ 标题/小节加权 + 领域同义词扩展
+- 检索：BM25F（倒排索引 + 标题/小节字段加权 + 问句停用词切分 + 短语命中 + 领域同义词扩展）
 - 持久化：数据/RAG索引.json（原子写入，文档签名变化时自动重建）
 - 对外：search / build_context / list_docs / get_doc / upsert_doc / delete_doc / rebuild
 
@@ -33,7 +33,7 @@ INDEX_FILE = os.environ.get("FOOTDAD_RAG_INDEX") or os.path.join(DATA_DIR, "RAG�
 README_FILE = os.path.join(BASE_DIR, "README.md")
 RECYCLE_DIR = os.path.join(DATA_DIR, "回收站")
 
-INDEX_VERSION = 1
+INDEX_VERSION = 2
 CHUNK_TARGET = 680
 CHUNK_MAX = 1100
 CHUNK_OVERLAP = 90
@@ -49,24 +49,46 @@ _SPACE_RE = re.compile(r"[ \t]+")
 _SYNONYMS = {
     "胜平负": ("1x2", "主胜", "平局", "客胜", "欧赔"),
     "欧赔": ("胜平负", "公平赔率", "返还率"),
-    "大小球": ("总进球", "进球数"),
-    "亚盘": ("让球", "让球盘"),
+    "大小球": ("总进球", "进球数", "大球", "小球"),
+    "亚盘": ("让球", "让球盘", "让球线"),
     "盘口": ("让球", "赔率", "抽水"),
     "抽水": ("返还率", "去水概率", "公平赔率"),
-    "预期进球": ("λ", "lambda", "xG"),
+    "返还率": ("抽水", "公平赔率"),
+    "预期进球": ("λ", "lambda", "xg"),
     "xg": ("预期进球", "λ"),
     "伤停": ("伤病", "停赛", "阵容"),
+    "伤病": ("伤停", "停赛", "缺阵"),
     "首发": ("阵容", "预计首发", "官方首发"),
     "首发名单": ("阵容", "预计首发", "官方首发"),
     "模型原理": ("dixon-coles", "双泊松", "时间衰减", "半衰期"),
+    "双泊松": ("dixon-coles", "泊松", "比分矩阵"),
     "联赛强度": ("跨联赛", "强度比", "虚拟强度"),
     "专家": ("市场专家", "校准", "验证门槛"),
     "ai层": ("ai融合", "神经网络", "融合权重"),
     "知识库": ("rag", "检索", "引用"),
+    "智能体": ("agent", "工作流", "langgraph"),
+    "工作流": ("编排", "节点", "langgraph"),
+    "半全场": ("半场", "全场", "htft"),
+    "双方进球": ("btts", "双方均进球"),
+    "btts": ("双方进球", "双方均进球"),
+    "命中率": ("回测", "准确率", "对数损失"),
+    "回测": ("时间前向", "对数损失", "命中率"),
     "epl": ("英超",),
     "ucl": ("欧冠",),
     "xgboost": ("预期进球",),
 }
+
+# 问句停用词：切分查询片段（用空白替换而不是直接删除，避免跨词拼出伪双字词）
+_QUERY_STOP_WORDS = (
+    "请问一下", "请问", "帮我", "帮忙", "告诉我", "能不能", "能否", "怎么样",
+    "怎么算", "怎么", "怎样", "如何", "为什么", "为何", "什么", "是否",
+    "有哪些", "哪些", "哪个", "哪里", "多少", "介绍一下", "介绍", "解释",
+    "说明", "一下", "可不可以", "可以", "关于", "以及", "或者", "还是",
+    "但是", "然后", "我想", "想知道", "的", "了", "吗", "呢", "吧", "啊",
+)
+_QUERY_STOP_RE = re.compile(
+    "|".join(re.escape(w) for w in sorted(_QUERY_STOP_WORDS, key=len, reverse=True))
+    + r"|[？?。！!，,；;：:、\n\r\t\s]+")
 
 
 # ---------------------------------------------------------------------
@@ -208,13 +230,44 @@ def chunk_document(text, doc_id, title):
     return chunks
 
 
+def _query_segments(query):
+    """按问句停用词/标点切分查询，保留内容片段，避免“怎么/如何”等噪声词参与匹配。"""
+    ql = str(query or "").strip().lower()
+    parts = [p.strip() for p in _QUERY_STOP_RE.split(ql) if p and p.strip()]
+    return parts or ([ql] if ql else [])
+
+
+def _query_phrases(query, limit=18):
+    """从查询片段提取 2~4 字短语（长短语优先），用于短语命中加分。"""
+    out, seen = [], set()
+    for seg in _query_segments(query):
+        for word in _ASCII_RE.findall(seg):
+            if len(word) >= 2 and word not in seen:
+                seen.add(word)
+                out.append(word)
+        for run in _CJK_RE.findall(seg):
+            n = len(run)
+            for size in range(min(4, n), 1, -1):
+                for i in range(0, n - size + 1):
+                    ph = run[i:i + size]
+                    if ph not in seen:
+                        seen.add(ph)
+                        out.append(ph)
+    out.sort(key=lambda x: (-len(x), x))
+    return out[:limit]
+
+
 def _expand_query(query):
-    """返回 {token: weight}：原始查询词权重 1，领域同义词 0.45。"""
+    """返回 {token: weight}：内容片段词元权重 1，领域同义词 0.45。"""
     q = str(query or "").strip()
     ql = q.lower()
     weights = {}
-    for tok in tokenize(ql):
-        weights[tok] = min(1.5, weights.get(tok, 0.0) + 0.75)
+    for seg in _query_segments(ql):
+        for tok in tokenize(seg):
+            weights[tok] = min(1.5, weights.get(tok, 0.0) + 0.75)
+    if not weights:
+        for tok in tokenize(ql):
+            weights[tok] = min(1.5, weights.get(tok, 0.0) + 0.75)
     for key, syns in _SYNONYMS.items():
         if key in ql:
             for syn in syns:
@@ -333,12 +386,17 @@ class KnowledgeBase:
         docs = list(data.get("docs") or [])
         postings = {}
         lengths = []
+        title_terms = []
+        heading_terms = []
         for idx, ch in enumerate(chunks):
+            text_toks = tokenize(ch.get("text") or "")
+            heading_toks = tokenize(ch.get("heading") or "")
+            title_toks = tokenize(ch.get("title") or "")
             # 标题 / 小节重复计入，让检索更偏向主题相关的块
-            weighted = (tokenize(ch.get("text") or "")
-                        + tokenize(ch.get("heading") or "") * 2
-                        + tokenize(ch.get("title") or ""))
+            weighted = text_toks + heading_toks * 2 + title_toks
             lengths.append(len(weighted))
+            title_terms.append(frozenset(title_toks))
+            heading_terms.append(frozenset(heading_toks))
             for tok, n in Counter(weighted).items():
                 postings.setdefault(tok, {})[idx] = n
         return {
@@ -347,6 +405,8 @@ class KnowledgeBase:
             "docs": docs,
             "postings": postings,
             "lengths": lengths,
+            "title_terms": title_terms,
+            "heading_terms": heading_terms,
             "avgdl": (sum(lengths) / len(lengths)) if lengths else 1.0,
         }
 
@@ -395,14 +455,28 @@ class KnowledgeBase:
         avgdl = rt["avgdl"] or 1.0
         k1, b = 1.5, 0.75
         ql = q.lower()
+        # 倒排索引候选：只对真正包含查询词元的块打分，避免全文逐块扫描
+        cand = set()
+        for tok in weights:
+            plist = rt["postings"].get(tok)
+            if plist:
+                cand.update(plist.keys())
+        if not cand:
+            return []
+        phrases = _query_phrases(q)
+        title_terms = rt.get("title_terms") or []
+        heading_terms = rt.get("heading_terms") or []
         scoring = []
-        for idx, ch in enumerate(chunks):
+        for idx in cand:
+            ch = chunks[idx]
             if doc_id and ch.get("doc") != doc_id:
                 continue
             score = 0.0
             matched = 0.0
             total_w = 0.0
             dl = rt["lengths"][idx] or 1
+            tt = title_terms[idx] if idx < len(title_terms) else frozenset()
+            ht = heading_terms[idx] if idx < len(heading_terms) else frozenset()
             for tok, w in weights.items():
                 total_w += w
                 plist = rt["postings"].get(tok)
@@ -415,17 +489,33 @@ class KnowledgeBase:
                 idf = math.log(1.0 + (n_chunks - df + 0.5) / (df + 0.5))
                 denom = tf + k1 * (1.0 - b + b * dl / avgdl)
                 score += w * idf * (tf * (k1 + 1.0)) / denom
+                # BM25F 字段加权：命中标题/小节额外加分
+                if tok in tt:
+                    score += w * idf * 0.35
+                if tok in ht:
+                    score += w * idf * 0.25
                 matched += w
             if score <= 0:
                 continue
             coverage = matched / total_w if total_w else 0.0
             score *= (0.45 + 0.55 * coverage)
+            text_low = (ch.get("text") or "").lower()
+            title_h = (ch.get("title") or "") + "\n" + (ch.get("heading") or "")
+            title_h_low = title_h.lower()
             if len(ql) >= 2:
-                title_h = (ch.get("title") or "") + "\n" + (ch.get("heading") or "")
-                if ql in (ch.get("text") or "").lower():
+                if ql in text_low:
                     score += 1.1
-                if ql in title_h.lower():
+                if ql in title_h_low:
                     score += 1.8
+            # 问句里的关键短语命中（如“公平赔率怎么算”→ 片段“公平赔率”）
+            ph_bonus = 0.0
+            for ph in phrases:
+                if ph in title_h_low:
+                    ph_bonus += 0.5 * (len(ph) - 1)
+                elif ph in text_low:
+                    ph_bonus += 0.25 * (len(ph) - 1)
+            if ph_bonus:
+                score += min(ph_bonus, 2.2)
             if score >= min_score:
                 scoring.append((score, idx))
         scoring.sort(key=lambda x: (-x[0], x[1]))
@@ -491,7 +581,7 @@ class KnowledgeBase:
             "kbDir": self.kb_dir,
             "indexFile": self.index_file,
             "readonlyDocs": [d["id"] for d in rt["docs"] if d.get("readonly")],
-            "rerank": "bm25+cjk-bigram+heading-boost+synonyms",
+            "rerank": "bm25+field-boost+phrase+synonyms+cjk-bigram",
         }
 
     def list_docs(self):

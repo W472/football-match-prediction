@@ -84,18 +84,23 @@
     leagueAvg: 2.7,
     busy: false,
     pending: false,
+    analyzeAbort: null,     // 当前分析请求的取消器：切对阵/改参数时中止旧请求
     tab: 'home',
     dataHtml: null,
     dataKey: null,
     intel: null,            // 赛前情报：{key, phase: 'loading'|'done'|'error', data, error}
     intelApplied: null,     // 已应用的情报快照：{key, lineupType, home, away, suggest}（检测临场变化）
     intelAutoKey: '',       // 已自动预取过的对阵 key（避免反复自动请求）
+    intelAbort: null,       // 当前赛前情报请求的取消器
     experts: null,          // 市场专家明细：/api/experts 的状态（LogLoss / 启用桶数）
     homeFx: null,           // 未来两日对阵：/api/fixtures 的结果
     homeFxPhase: '',        // '' | 'loading' | 'error'
     homeFxError: '',
+    homeHeroBound: { h: '', a: '' },   // 首页 hero 输入框上次绑定的队名（用于判断用户是否正在编辑）
     fxEdit: '',             // 正在录比分的对阵 id（'' = 没有在编辑）
     homeSt: null,           // 首页积分榜预览：/api/standings
+    homeStPhase: '',        // '' | 'loading'（避免重复请求）
+    homeStError: '',        // 首页积分榜读取失败原因（展示给用户，不静默吞掉）
     homeStLeague: '',       // 预览选中的联赛
     logos: {},              // 队徽：中文队名 → FotMob id（/api/logos）
     players: null,          // 球员榜：{data, status}
@@ -104,6 +109,7 @@
     playersLeague: '',      // 球员榜选中的联赛
     playersStat: 'goals',   // 球员榜选中的榜单
     plPoll: null,           // 球员数据抓取中的轮询定时器
+    plPollStart: 0,         // 轮询开始时间（限定最长轮询时长，避免无限轮询）
     ai: {                   // AI 助手：大模型 + Agent 工具循环
       messages: loadAiHistory(),
       busy: false,
@@ -113,6 +119,7 @@
       live: null,           // 正在进行的这一轮：{phase, step, maxSteps, trace}
       abort: null,
       traceOpen: Object.create(null),
+      images: [],           // 待发送的多模态图片：[{id, name, bytes, dataUrl}]
     },
     kb: {                  // 知识库 / RAG 管理
       status: null,
@@ -124,6 +131,19 @@
       searchQ: '',
       editingId: '',
       readonly: false,
+    },
+    aiStack: {             // AI 能力栈：提示词模板 / 术语库 / LangChain / 多模态
+      stack: null,
+      loaded: false,
+      loading: false,
+      prompts: { q: '', category: '', items: [], categories: [], stats: null, activeId: '' },
+      promptVars: {},      // 当前模板的变量草稿
+      promptRendered: null,// POST /api/ai/prompts/preview 结果
+      glossary: { q: '', category: '', items: [], categories: [], stats: null, activeTerm: '' },
+      glossaryDetail: null,
+      ragQ: '',
+      ragResult: null,
+      ragBusy: false,
     },
   };
 
@@ -517,16 +537,59 @@
   }
 
   // ---------------------------------------------------------------- 请求
-  async function api(url, body) {
-    const opt = { method: body === undefined ? 'GET' : 'POST' };
+  // 统一超时与错误提示：任何请求不会无限挂起；超时 / 断网都给出可读中文消息。
+  // opts: { timeout: 毫秒, signal: 外部 AbortSignal }
+  async function api(url, body, opts) {
+    opts = opts || {};
+    const timeout = opts.timeout != null ? opts.timeout : 20000;
+    const ac = new AbortController();
+    let timedOut = false;
+    const timer = setTimeout(() => { timedOut = true; ac.abort(); }, Math.max(1000, timeout));
+    const outer = opts.signal || null;
+    const onOuter = () => ac.abort();
+    if (outer) {
+      if (outer.aborted) ac.abort();
+      else outer.addEventListener('abort', onOuter, { once: true });
+    }
+    const path = String(url).split('?')[0];
+    const opt = { method: body === undefined ? 'GET' : 'POST', signal: ac.signal };
     if (body !== undefined) {
       opt.headers = { 'Content-Type': 'application/json' };
       opt.body = JSON.stringify(body);
     }
-    const res = await fetch(url, opt);
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error(data.error || ('请求失败 (' + res.status + ')'));
-    return data;
+    try {
+      const res = await fetch(url, opt);
+      const text = await res.text();
+      let data = {};
+      if (text) {
+        try { data = JSON.parse(text); }
+        catch (e) {
+          if (res.ok) throw new Error('后端返回了无法解析的内容：' + path);
+          data = {};
+        }
+      }
+      if (!res.ok) throw new Error((data && data.error) || ('请求失败 (' + res.status + ')'));
+      return data;
+    } catch (e) {
+      if (e && e.name === 'AbortError') {
+        if (timedOut) {
+          const err = new Error('请求超时（超过 ' + Math.round(timeout / 1000) +
+            ' 秒无响应）：' + path + '，请检查后端状态或稍后重试');
+          err.name = 'TimeoutError';
+          throw err;
+        }
+        const err = new Error('请求已取消');
+        err.name = 'AbortError';
+        throw err;
+      }
+      if (e && e.name === 'TypeError') {
+        throw new Error('无法连接本地服务（可能后端未启动或已断开）：' + path);
+      }
+      throw e;
+    } finally {
+      clearTimeout(timer);
+      if (outer) outer.removeEventListener('abort', onOuter);
+    }
   }
 
   // ---------------------------------------------------------------- 界面状态
@@ -558,9 +621,6 @@
     try {
       const b = await api('/api/bootstrap');
       state.datasets = b.datasets || [];
-      try {
-        state.logos = (await api('/api/logos')).logos || {};
-      } catch (err) { /* 队徽加载失败不影响主流程 */ }
       const d = b.defaults || {};
       state.params = {
         dataFile: d.dataFile || '',
@@ -590,13 +650,45 @@
         switchTab('home');
         return;
       }
-      await runAnalysis();
+      // 首屏先渲染首页，不等模型拟合；队徽/分析在后台加载，完成后原地更新
       switchTab('home');
+      loadLogos();
+      runAnalysis();
     } catch (e) {
-      $('#view-analysis').innerHTML = '<div class="error-box">无法连接后端服务：' + esc(e.message) +
-        '\n\n请确认已运行：python web_server.py</div>';
+      const msg = '无法连接后端服务：' + ((e && e.message) || '网络错误') +
+        '\n\n请确认已运行：python web_server.py';
+      const an = $('#view-analysis');
+      if (an) an.innerHTML = '<div class="error-box">' + esc(msg) + '</div>';
+      const home = $('#view-home');
+      if (home) {
+        home.innerHTML = '<div class="error-box">' + esc(msg) +
+          '<div style="margin-top:12px"><button class="btn" type="button" data-act="boot-retry">重新连接</button></div></div>';
+      }
       setStatus('后端未连接', 'err');
     }
+  }
+
+  // 队徽异步加载：不阻塞首屏；拿到后原地替换已渲染的兜底徽章
+  let logosReq = null;
+  function applyLogos() {
+    $$('.tbadge.is-fallback').forEach((el) => {
+      const name = el.getAttribute('title') || '';
+      const id = (state.logos || {})[name];
+      if (!id) return;
+      el.classList.remove('is-fallback');
+      el.innerHTML = '<img src="https://images.fotmob.com/image_resources/logo/teamlogo/' +
+        esc(id) + '.png" alt="" loading="lazy" referrerpolicy="no-referrer" ' +
+        'onerror="this.style.display=\'none\';this.parentNode.classList.add(\'is-fallback\')">' +
+        '<i>' + esc(crest(name)) + '</i>';
+    });
+  }
+  async function loadLogos() {
+    if (logosReq) return logosReq;
+    logosReq = api('/api/logos', undefined, { timeout: 15000 }).then((r) => {
+      state.logos = (r && r.logos) || {};
+      applyLogos();
+    }).catch(() => { /* 队徽加载失败不影响主流程 */ }).finally(() => { logosReq = null; });
+    return logosReq;
   }
 
   function fillDatasetSelect() {
@@ -651,7 +743,9 @@
       const b = await api('/api/bootstrap');
       state.datasets = b.datasets || [];
       fillDatasetSelect();
-    } catch (e) { /* 忽略 */ }
+    } catch (e) {
+      toast('刷新数据集列表失败：' + e.message, true);
+    }
   }
 
   // ---------------------------------------------------------------- 赛前修正
@@ -840,11 +934,11 @@
     if (btn.disabled) return;
     const label = btn.innerHTML;
     btn.disabled = true;
-    btn.textContent = '调参中…（约半分钟）';
+    btn.textContent = '调参中…（约 1 分钟）';
     try {
       const body = { dataFile: state.params.dataFile };
       if (state.params.dataFile === MANUAL_KEY) body.matches = state.matches;
-      const r = await api('/api/tune', body);
+      const r = await api('/api/tune', body, { timeout: 360000 });
       state.params.halfLife = r.halfLife;
       state.params.ridge = r.ridge;
       try {
@@ -899,7 +993,13 @@
   async function runAnalysis() {
     clearTimeout(debounceTimer);
     const seq = ++analysisSeq;
-    if (state.busy) { state.pending = true; return; }
+    if (state.busy) {
+      state.pending = true;
+      if (state.analyzeAbort) {
+        try { state.analyzeAbort.abort(); } catch (err) { /* 忽略 */ }
+      }
+      return;
+    }
     state.busy = true;
     setBusy(true);
     setStatus('计算中…', 'busy');
@@ -907,11 +1007,13 @@
     const bodyKey = JSON.stringify(body);
     // 回包时若已有更新的请求，或用户已改动对阵/参数，这次结果就过期了
     const isStale = () => seq !== analysisSeq || JSON.stringify(payload()) !== bodyKey;
+    const ac = new AbortController();
+    state.analyzeAbort = ac;
     try {
       // 分析结果与市场专家状态一起拿：专家卡要展示每个玩法的验证 LogLoss
       const [d, expStatus] = await Promise.all([
-        api('/api/analyze', body),
-        api('/api/experts').catch(() => null),
+        api('/api/analyze', body, { timeout: 30000, signal: ac.signal }),
+        api('/api/experts', undefined, { timeout: 15000, signal: ac.signal }).catch(() => null),
       ]);
       if (isStale()) return;
       state.experts = expStatus;
@@ -920,13 +1022,20 @@
       state.params.away = d.fixture.away;
       state.leagueAvg = d.meta.leagueAvg;
       state.dataHtml = null;
-      // 对阵变了：旧的赛前情报不再适用
-      if (state.intel && state.intel.key !== intelKey()) state.intel = null;
+      // 对阵变了：旧的赛前情报不再适用（同时中止还在路上的旧请求）
+      if (state.intel && state.intel.key !== intelKey()) {
+        state.intel = null;
+        if (state.intelAbort) {
+          try { state.intelAbort.abort(); } catch (err) { /* 忽略 */ }
+          state.intelAbort = null;
+        }
+      }
       syncTeams(d.teams, d.fixture.home, d.fixture.away);
       renderTopMeta(d.meta);
       renderNameNotice(d.meta);
       renderAnalysis(d);
-      renderRank(d.rank, d.meta);
+      if (state.tab === 'rank') renderRank(d.rank, d.meta);   // 实力榜切到该页时才渲染
+      refreshHomeSummary();
       $('#modelHint').textContent = 'ρ ' + num(d.meta.rho, 3);
       setStatus('已更新 · ' + d.meta.elapsedMs + ' ms' + (d.meta.cached ? ' · 缓存' : ' · 重新拟合'), 'ok');
       // 赛前情报自动预取：每个对阵只自动触发一次，后台进行不阻塞主分析
@@ -939,7 +1048,7 @@
       if (isStale()) return;
       const shortManual = state.params.dataFile === MANUAL_KEY && state.matches.length < 10;
       setStatus(shortManual ? '等数据' : '计算失败', shortManual ? 'busy' : 'err');
-      if (!shortManual) toast(e.message, true);
+      if (!shortManual) toast((e && e.message) || '分析失败', true);
       if (shortManual) {
         $('#view-analysis').innerHTML =
           '<div class="empty"><span class="big">✎</span>' +
@@ -948,9 +1057,11 @@
           '在左侧「添加球队」里录入比赛：填队名，每行一场填对手和比分，<br>' +
           '也可以导入比分 CSV。至少 30 场后模型才比较可靠。</div></div>';
       } else {
-        $('#view-analysis').innerHTML = '<div class="error-box">' + esc(e.message) + '</div>';
+        $('#view-analysis').innerHTML = '<div class="error-box">' + esc((e && e.message) || '分析失败') +
+          '<div style="margin-top:12px"><button class="btn mini" type="button" data-act="reload-analysis">重试分析</button></div></div>';
       }
     } finally {
+      if (state.analyzeAbort === ac) state.analyzeAbort = null;
       state.busy = false;
       setBusy(false);
       if (state.pending || isStale()) {
@@ -966,10 +1077,19 @@
     $$('#tabs .tab').forEach((b) => b.classList.toggle('is-active', b.dataset.tab === tab));
     $$('.view').forEach((v) => v.classList.toggle('is-active', v.id === 'view-' + tab));
     if (tab === 'data') renderData(false);
+    if (tab === 'rank') {
+      if (state.result) renderRank(state.result.rank, state.result.meta);
+      else {
+        const rv = $('#view-rank');
+        if (rv && !rv.innerHTML) rv.innerHTML = '<div class="empty"><span class="big">◌</span>' +
+          '<div>正在等待分析结果…</div></div>';
+      }
+    }
     if (tab === 'home') { renderHome(); loadHome(); }
     if (tab === 'players') { renderPlayers(); loadPlayers(); }
     if (tab === 'ai') renderAi();
     if (tab === 'kb') renderKb();
+    if (tab === 'aistack') renderAiStack();
     if (tab === 'backtest' && !$('#btRun')) renderBacktestShell();
     if (tab === 'compare') renderCompare();
     if (tab === 'standings') renderStandings();
@@ -1024,7 +1144,7 @@
         factorsBlock(d), 'span-12') +
       card('市场专家', '每个玩法一个独立模型 · 逐市场验证决定启用或回退矩阵', expertsBlock(d), 'span-12') +
       card('近期状态', '最近 5 场 · 可一键折算进赛前修正', recentFormBlock(d), 'span-12') +
-      card('赛前情报', 'ESPN · 预计首发 / 伤停 / 对位评分', intelBlock(d), 'span-12') +
+      card('赛前情报', 'ESPN / FPL · 预计首发 / 伤停 / 对位评分', intelBlock(d), 'span-12') +
       card('历史交锋', '按当前对阵的主客视角统计', h2hBlock(d), 'span-12') +
     '</div>';
     restoreOdds();
@@ -1096,7 +1216,7 @@
     if (btn) { btn.disabled = true; btn.textContent = '训练中…（首次约 1~1.5 分钟）'; }
     setStatus('训练市场专家 + AI 层…', 'busy');
     try {
-      const r = await api('/api/experts/train', payload());
+      const r = await api('/api/experts/train', payload(), { timeout: 180000 });
       state.experts = r.status || null;
       const on = Object.keys(r.markets || {}).filter((k) => r.markets[k].enabled)
         .map((k) => EXP_LABELS[k] || k);
@@ -1444,7 +1564,7 @@
   const INTEL_ABSENT_TYPE = {
     injury: '伤病', suspension: '停赛', doubtful: '存疑', illness: '生病',
     knock: '轻伤', fatigue: '疲劳', international: '国家队',
-    'international duty': '国家队征召', loan: '租借', other: '其他',
+    'international duty': '国家队征召', loan: '租借', unavailable: '缺阵', other: '其他',
   };
   function intelAbsentType(t) {
     const k = String(t || '').trim().toLowerCase();
@@ -1505,17 +1625,17 @@
     const fresh = it && it.key === intelKey();
     if (!state.params.home || !state.params.away || !fresh) {
       return '<div class="intel-empty">' +
-        '<div class="intel-intro">分析完成后会自动从 ESPN 抓取两队的常规首发与伤停名单，按「锋线 / 中场 / 防线 / 门将」' +
+        '<div class="intel-intro">分析完成后会自动从 ESPN 抓取两队的常规首发与伤停名单（英超伤停由 FPL 补充），按「锋线 / 中场 / 防线 / 门将」' +
         '评分算出对位差，再折算成赛前修正系数。抓取失败不影响主分析。</div>' +
         '<div class="intel-act">' +
           '<button class="rf-btn" data-act="intel-load" type="button">获取赛前情报</button>' +
-          '<span class="card-note">首次约 2~30 秒（ESPN 公开数据接口），5 分钟内重复查看直接读缓存</span>' +
+          '<span class="card-note">首次约 3~35 秒（ESPN / FPL 公开数据接口），5 分钟内重复查看直接读缓存</span>' +
         '</div></div>';
     }
     if (it.phase === 'loading') {
-      return '<div class="intel-empty"><div class="intel-loading"><i></i>正在抓取 ESPN 数据…' +
+      return '<div class="intel-empty"><div class="intel-loading"><i></i>正在抓取赛前情报（ESPN / FPL）…' +
         '<span class="intel-wait" id="intel-wait">0 秒</span>' +
-        '<span class="card-note">一般 2~30 秒；超时或限流会自动重试并回退最近缓存，请耐心等待</span></div></div>';
+        '<span class="card-note">一般 3~30 秒；超时或限流会自动重试并回退最近缓存，请耐心等待</span></div></div>';
     }
     if (it.phase === 'error') {
       const noMap = /队名对照里没有「([^」]+)」/.exec(it.error || '');
@@ -1628,14 +1748,20 @@
     const absent = (p, name) => {
       const list = p.absent || [];
       if (!list.length) return '<div class="intel-side"><div class="intel-side-head">' + esc(name) + '</div>' +
-        '<div class="intel-none">暂无伤停记录</div></div>';
-      const rows = list.slice(0, 8).map((a) =>
-        '<div class="intel-abs' + (a.key ? ' key' : '') + '">' +
+        '<div class="intel-none">暂无伤停记录</div>' +
+        '<div class="intel-none-note">ESPN / FPL 暂未收录该队伤停信息</div></div>';
+      const rows = list.slice(0, 8).map((a) => {
+        const note = [intelAbsentType(a.type), a.return].filter(Boolean).join(' · ');
+        const tip = a.detail ? ' title="' + esc(a.detail) + '"' : '';
+        return '<div class="intel-abs' + (a.key ? ' key' : '') + '"' + tip + '>' +
           '<span class="intel-abs-name">' + esc(a.name) + '</span>' +
           (a.rating != null ? '<span class="intel-abs-score">' + num(a.rating, 2) + '</span>' : '') +
-          '<span class="intel-abs-note">' + esc([intelAbsentType(a.type), a.return].filter(Boolean).join(' · ')) + '</span>' +
-        '</div>').join('');
-      return '<div class="intel-side"><div class="intel-side-head">' + esc(name) + '</div>' + rows + '</div>';
+          '<span class="intel-abs-note">' + esc(note) + '</span>' +
+        '</div>';
+      }).join('');
+      const more = list.length > 8
+        ? '<div class="intel-none-note">共 ' + list.length + ' 人，仅显示前 8 人</div>' : '';
+      return '<div class="intel-side"><div class="intel-side-head">' + esc(name) + '</div>' + rows + more + '</div>';
     };
 
     const s = x.suggest || {};
@@ -1673,6 +1799,11 @@
     const key = intelKey();
     if (!force && it && it.phase === 'loading' && it.key === key) return;
     if (!state.params.home || !state.params.away) return;
+    if (state.intelAbort) {
+      try { state.intelAbort.abort(); } catch (err) { /* 忽略 */ }
+    }
+    const ac = new AbortController();
+    state.intelAbort = ac;
     const req = { key: key, phase: 'loading' };
     state.intel = req;
     if (state.result) renderAnalysis(state.result);
@@ -1690,15 +1821,18 @@
     try {
       const q = '/api/intel?home=' + encodeURIComponent(state.params.home) +
         '&away=' + encodeURIComponent(state.params.away) + (force ? '&refresh=1' : '');
-      const d = await api(q);
-      if (state.intel !== req) { clearInterval(timer); return; }   // 已换对阵，丢弃旧响应
+      const d = await api(q, undefined, { timeout: 65000, signal: ac.signal });
+      if (state.intel !== req) return;   // 已换对阵，丢弃旧响应
       state.intel = { key: key, phase: 'done', data: d };
     } catch (e) {
-      if (state.intel !== req) { clearInterval(timer); return; }
-      state.intel = { key: key, phase: 'error', error: e.message };
+      if (state.intel !== req) return;
+      if (e && e.name === 'AbortError') return;    // 被新请求取消，不展示错误
+      state.intel = { key: key, phase: 'error', error: (e && e.message) || '赛前情报获取失败' };
+    } finally {
+      clearInterval(timer);
+      if (state.intelAbort === ac) state.intelAbort = null;
     }
-    clearInterval(timer);
-    if (state.result) renderAnalysis(state.result);
+    if (state.result && state.intel && state.intel.key === intelKey()) renderAnalysis(state.result);
   }
 
   function applyIntelAdj() {
@@ -1759,6 +1893,24 @@
     '</div>';
   }
 
+  function intervalStrip(d) {
+    const u = d && d.uncertainty;
+    if (!u || !u.outcomes || !u.lambdas) return '';
+    const o = u.outcomes, L = u.lambdas;
+    const pr = (s) => (s && s.low != null && s.high != null) ? pct(s.low) + ' ~ ' + pct(s.high) : '—';
+    const lm = (s) => (s && s.low != null && s.high != null) ? num(s.low, 2) + ' ~ ' + num(s.high, 2) : '—';
+    const conf = u.confidence ? Math.round(u.confidence * 100) : 90;
+    return '<div class="unc-strip" title="参数估计不确定性经蒙特卡洛传播得到；不包含单场偶然性与伤停等模型外信息，不是胜负保证">' +
+      '<span class="unc-tag">' + conf + '% 预测区间</span>' +
+      '<span class="unc-item">主胜 <b>' + pr(o.home) + '</b></span>' +
+      '<span class="unc-item">平局 <b>' + pr(o.draw) + '</b></span>' +
+      '<span class="unc-item">客胜 <b>' + pr(o.away) + '</b></span>' +
+      '<span class="unc-item">λ 总进球 <b>' + lm(L.total) + '</b></span>' +
+      '<span class="unc-item">大 2.5 <b>' + pr(u.over25) + '</b></span>' +
+      '<span class="unc-item">BTTS <b>' + pr(u.btts) + '</b></span>' +
+      '</div>';
+  }
+
   function oneXTwo(d) {
     const o = d.outcomes;
     state.prob = { home: o.home.p, draw: o.draw.p, away: o.away.p };
@@ -1776,6 +1928,7 @@
       '<thead><tr><th>结果</th><th>概率 / 市场去水</th><th>公平</th><th>市场赔率</th><th>期望</th><th>凯利</th></tr></thead>' +
       '<tbody>' + row('home', '主胜', o.home) + row('draw', '平局', o.draw) + row('away', '客胜', o.away) +
       '</tbody></table></div>' +
+      intervalStrip(d) +
       '<div class="odds-meta" id="oddsMeta"></div>' +
       '<div class="odds-rate">' +
         '<label for="payoutRate">竞彩返还率</label>' +
@@ -1787,7 +1940,9 @@
       '<p class="card-note" style="margin:8px 0 0">公平 = 1 ÷ 模型概率（无抽水理论值）。' +
       '「竞彩返还率」用于其它玩法表：竞彩参考赔率 = 公平赔率 × 返还率；' +
       '填齐三项官方赔率后自动反推实际返还率与去水概率（不同玩法可分别改这个比例）。' +
-      '凯利建议取 1/4 注。</p>';
+      '凯利建议取 1/4 注。' +
+      (d.uncertainty ? ' 上方预测区间来自参数标准误的蒙特卡洛传播，只反映参数估计误差，不包含单场偶然性。' : '') +
+      '</p>';
   }
 
   function heatmap(d) {
@@ -2998,7 +3153,7 @@
       ? '<span class="pill green">● 模型就绪</span>' +
         '<span class="pill">样本 <b>' + m.nMatches + '</b> 场 · <b>' + m.nTeams + '</b> 队</span>'
       : '<span class="pill">正在连接后端…</span>';
-    return '<section class="card home-hero span-12">' +
+    return '<section class="card home-hero span-12" id="homeHero">' +
       '<div class="hh-top">' +
         '<div class="hh-title-wrap">' +
           '<div class="hh-title">搜索球队对阵</div>' +
@@ -3009,11 +3164,11 @@
       '<div class="hh-form">' +
         '<div class="hh-pick"><span class="hh-lab">主队</span>' +
           '<input class="text-input hh-input" id="hhHome" list="teamOptions" autocomplete="off" ' +
-            'spellcheck="false" placeholder="搜球队，如 曼城"></div>' +
+            'spellcheck="false" placeholder="搜球队，如 曼城" value="' + esc(state.params.home || '') + '"></div>' +
         '<button class="swap-btn hh-swap" id="hhSwap" type="button" title="交换主客">⇄</button>' +
         '<div class="hh-pick"><span class="hh-lab">客队</span>' +
           '<input class="text-input hh-input" id="hhAway" list="teamOptions" autocomplete="off" ' +
-            'spellcheck="false" placeholder="搜球队，如 阿森纳"></div>' +
+            'spellcheck="false" placeholder="搜球队，如 阿森纳" value="' + esc(state.params.away || '') + '"></div>' +
         '<button class="hh-go" id="hhGo" type="button">开始分析 →</button>' +
       '</div>' +
       '<div class="hh-quick" id="hhQuick"></div>' +
@@ -3038,7 +3193,9 @@
       '<span class="qp-v">' + val + '</span>' +
       (sub ? '<span class="qp-sub">' + sub + '</span>' : '') + '</div>';
     const bp = d.btts && d.btts.p != null ? d.btts.p : null;
-    return card('结论速览', '当前对阵 · 复制后可直接发微信',
+    return '<section class="card span-12" id="homeQuickPicks">' +
+      '<div class="card-head"><div class="card-title"><i></i>结论速览</div>' +
+        '<span class="card-note">当前对阵 · 复制后可直接发微信</span></div>' +
       '<div class="qp-wrap">' +
         '<div class="qp-top"><b>' + tbadge(f.home, 'xs') + esc(f.home) + '</b><i>vs</i><b>' +
           tbadge(f.away, 'xs') + esc(f.away) + '</b>' +
@@ -3058,7 +3215,8 @@
           '<button class="rf-btn" type="button" data-act="qp-copy">复制速览</button>' +
           '<button class="rf-btn" type="button" data-act="qp-goto">看详细分析 →</button>' +
         '</div>' +
-      '</div>');
+      '</div>' +
+    '</section>';
   }
 
   function fallbackCopy(txt, done) {
@@ -3206,7 +3364,17 @@
     const box = $('#homeStBox');
     if (!box) return;
     const r = state.homeSt;
-    if (!r) { box.innerHTML = '<div class="home-load small">正在按真实比分统计…</div>'; return; }
+    if (!r) {
+      if (state.homeStPhase === 'loading') {
+        box.innerHTML = '<div class="home-load small">正在按真实比分统计…</div>';
+      } else if (state.homeStError) {
+        box.innerHTML = '<div class="home-load small err">首页积分榜读取失败：' + esc(state.homeStError) +
+          ' <button class="rf-btn" type="button" data-act="st-refetch">重试</button></div>';
+      } else {
+        box.innerHTML = '<div class="home-load small">正在按真实比分统计…</div>';
+      }
+      return;
+    }
     const tables = r.tables || [];
     if (!tables.length) {
       box.innerHTML = '<div class="home-load small">还没有可统计的联赛。到「联赛」页给球队分配联赛后自动生成。</div>';
@@ -3252,10 +3420,19 @@
     const data = p.data;
     const st = p.status || {};
     if (!data) {
-      box.innerHTML = st.busy
-        ? '<div class="home-load"><span class="spinner"></span>球员数据首次抓取中…（约 1 分钟，完成后自动出现）</div>'
-        : '<div class="home-load">还没有球员数据。' +
+      const err = state.playersError || st.lastError;
+      if (state.playersPhase === 'loading') {
+        box.innerHTML = '<div class="home-load"><span class="spinner"></span>正在读取球员数据…</div>';
+      } else if (st.busy) {
+        box.innerHTML = '<div class="home-load"><span class="spinner"></span>球员数据首次抓取中…（约 1 分钟，完成后自动出现）</div>';
+      } else if (err) {
+        box.innerHTML = '<div class="home-load err">球员数据读取失败：' + esc(err) +
+          ' <button class="rf-btn" type="button" data-act="pl-reload">重试</button>' +
+          ' <button class="rf-btn" type="button" data-act="pl-refresh">立即抓取</button></div>';
+      } else {
+        box.innerHTML = '<div class="home-load">还没有球员数据。' +
           '<button class="rf-btn" type="button" data-act="pl-refresh">立即抓取</button></div>';
+      }
       return;
     }
     const lgs = data.leagues || {};
@@ -3312,10 +3489,37 @@
     '</div>';
     $('#hhHome').value = state.params.home || '';
     $('#hhAway').value = state.params.away || '';
+    state.homeHeroBound = { h: state.params.home || '', a: state.params.away || '' };
     paintHomeFx();
     paintHomeQuick();
     paintHomeSt();
     paintHomePl();
+  }
+
+  // 分析完成后原地刷新首页的「搜索对阵」与「结论速览」，不打断用户输入、不重绘其它卡片
+  function refreshHomeSummary() {
+    if (state.tab !== 'home' || !$('#view-home')) return;
+    const active = document.activeElement;
+    const hero = $('#homeHero');
+    const hhH = $('#hhHome');
+    const hhA = $('#hhAway');
+    const bound = state.homeHeroBound || { h: '', a: '' };
+    const edited = (hhH && hhH.value !== (bound.h || '')) ||
+      (hhA && hhA.value !== (bound.a || ''));
+    if (hero && !edited && !(active && hero.contains(active))) {
+      hero.outerHTML = homeHeroCard();
+      state.homeHeroBound = { h: state.params.home || '', a: state.params.away || '' };
+    }
+    const qp = $('#homeQuickPicks');
+    const qpHtml = quickPicksCard();
+    if (qp && !qpHtml) qp.remove();
+    else if (qp && qpHtml && !(active && qp.contains(active))) qp.outerHTML = qpHtml;
+    else if (!qp && qpHtml) {
+      const grid = $('#view-home .grid');
+      const anchor = $('#homeHero') || (grid && grid.firstElementChild);
+      if (anchor) anchor.insertAdjacentHTML('afterend', qpHtml);
+    }
+    paintHomeQuick();
   }
 
   function homeAnalyze(h, a, league) {
@@ -3360,58 +3564,114 @@
 
   async function loadHomeSt() {
     if (state.homeSt) { paintHomeSt(); return; }
+    if (state.homeStPhase === 'loading') return;
+    state.homeStPhase = 'loading';
+    state.homeStError = '';
+    paintHomeSt();
     try {
-      state.homeSt = await api('/api/standings', payload());
-    } catch (e) { /* 忽略：首页预览失败不影响其他 */ }
+      state.homeSt = await api('/api/standings', payload(), { timeout: 25000 });
+      state.homeStError = '';
+    } catch (e) {
+      state.homeStError = (e && e.message) || '积分榜读取失败';
+    }
+    state.homeStPhase = '';
     paintHomeSt();
   }
 
   async function loadPlayers() {
     if (state.playersPhase === 'loading') return;
     state.playersPhase = 'loading';
+    paintHomePl();
+    paintPlayers();
     try {
-      const r = await api('/api/players');
+      const r = await api('/api/players', undefined, { timeout: 15000 });
       state.players = r;
       state.playersError = '';
       const st = r.status || {};
       if (!r.data && !st.lastError) {
-        if (!st.busy) await api('/api/players/refresh', {});
+        if (!st.busy) {
+          try {
+            const rr = await api('/api/players/refresh', {}, { timeout: 20000 });
+            if (r.status && rr.status) r.status = rr.status;
+          } catch (e) {
+            state.playersError = '触发抓取失败：' + ((e && e.message) || '网络错误');
+          }
+        }
+        if (!state.playersError) pollPlayers(5000);
+      } else if (st.busy) {
         pollPlayers(5000);
       }
     } catch (e) {
-      state.playersError = e.message;
+      state.playersError = (e && e.message) || '网络错误';
     }
     state.playersPhase = '';
     paintHomePl();
     paintPlayers();
   }
 
+  function stopPlayersPoll() {
+    if (state.plPoll) { clearTimeout(state.plPoll); state.plPoll = null; }
+    state.plPollStart = 0;
+  }
+
   function pollPlayers(delay) {
-    clearTimeout(state.plPoll);
-    state.plPoll = setTimeout(async () => {
-      let r = null;
-      try { r = await api('/api/players'); } catch (e) { /* 忽略 */ }
-      if (r) {
+    stopPlayersPoll();
+    state.plPollStart = Date.now();
+    const schedule = (ms) => {
+      state.plPoll = setTimeout(async () => {
+        state.plPoll = null;
+        let r = null;
+        try {
+          r = await api('/api/players', undefined, { timeout: 15000 });
+        } catch (e) {
+          state.playersError = '读取球员数据失败：' + ((e && e.message) || '网络错误');
+          stopPlayersPoll();
+          paintHomePl();
+          paintPlayers();
+          return;
+        }
+        state.playersError = '';
         state.players = r;
         paintHomePl();
         paintPlayers();
-      }
-      const st = (r && r.status) || {};
-      if (r && (st.busy || !r.data)) pollPlayers(5000);
-    }, delay || 5000);
+        const st = (r && r.status) || {};
+        if (st.busy) {
+          if (Date.now() - state.plPollStart > 10 * 60 * 1000) {
+            state.playersError = '球员数据抓取超过 10 分钟仍未完成，已停止自动刷新，可稍后重试';
+            stopPlayersPoll();
+            paintHomePl();
+            paintPlayers();
+            return;
+          }
+          schedule(5000);
+          return;
+        }
+        if (!r.data && st.lastError) state.playersError = st.lastError;
+        stopPlayersPoll();
+      }, delay || 5000);
+    };
+    schedule(delay || 5000);
   }
 
   async function refreshPlayers() {
     try {
-      const r = await api('/api/players/refresh', {});
+      const r = await api('/api/players/refresh', {}, { timeout: 20000 });
       toast(r.started ? '已开始抓取球员数据（约 1 分钟）' : '抓取任务已在跑，稍等');
+      state.playersError = '';
       if (state.players) state.players.status = r.status || {};
+      else state.players = { data: null, status: r.status || {} };
       paintHomePl();
       paintPlayers();
       pollPlayers(4000);
     } catch (e) {
-      toast('触发失败：' + e.message, true);
+      toast('触发失败：' + ((e && e.message) || '网络错误'), true);
     }
+  }
+
+  function reloadPlayers() {
+    state.playersError = '';
+    stopPlayersPoll();
+    loadPlayers();
   }
 
   async function saveFxManual() {
@@ -3505,10 +3765,16 @@
     const st = p.status || {};
     if (!data) {
       const err = state.playersError || st.lastError;
+      if (state.playersPhase === 'loading') {
+        box.innerHTML = '<div class="home-load"><span class="spinner"></span>正在读取球员数据…</div>';
+        return;
+      }
       box.innerHTML = st.busy
         ? '<div class="home-load"><span class="spinner"></span>首次抓取中…（8 个联赛 × 3 个榜单，约 1 分钟）</div>'
         : (err ? '<div class="home-load err">上次抓取失败：' + esc(err) + '</div>' : '') +
-          '<div style="margin:12px 0"><button class="rf-btn" type="button" data-act="pl-refresh">立即抓取</button></div>';
+          '<div style="margin:12px 0">' +
+            (err ? '<button class="rf-btn" type="button" data-act="pl-reload">重试读取</button> ' : '') +
+            '<button class="rf-btn" type="button" data-act="pl-refresh">立即抓取</button></div>';
       return;
     }
     const lgs = data.leagues || {};
@@ -4547,25 +4813,437 @@
     }
   }
 
-  // ---------------------------------------------------------------- 回测
+  // ---------------------------------------------------------------- 模型评测中心
+  // 模型卡 / 统计评测（Bootstrap CI + Diebold-Mariano + ECE + 可靠度 + 月度稳定性）/
+  // 漂移监控 / 模型版本注册中心（Champion）；以及保留的逐场明细回测。
+  const evalState = {
+    card: null, benchmark: null, drift: null, registry: null,
+    busy: Object.create(null),
+  };
+
+  function evalPlaceholder(msg) {
+    return '<div class="empty" style="padding:22px 10px"><div>' + esc(msg) + '</div></div>';
+  }
+
+  function evalRequest(extra) {
+    const req = {
+      dataFile: state.params.dataFile,
+      halfLife: state.params.halfLife,
+      ridge: state.params.ridge,
+    };
+    if (state.params.dataFile === MANUAL_KEY) {
+      if ((state.matches || []).length < 30) {
+        throw new Error('评测至少需要 30 场（现在 ' + (state.matches || []).length + ' 场）');
+      }
+      req.matches = state.matches;
+    }
+    return Object.assign(req, extra || {});
+  }
+
+  function evalMaxTests() {
+    const el = $('#evalMax');
+    const raw = parseInt(el ? el.value : '', 10);
+    return Math.max(20, Math.min(150, isFinite(raw) ? raw : 150));
+  }
+
   function renderBacktestShell() {
     const el = $('#view-backtest');
     el.innerHTML =
       '<div class="toolbar">' +
-        '<div class="field"><label>起始日期（留空 = 最后 1/4 场）</label>' +
+        '<div class="field"><label>评测场次（20~150，自动取最早可行起点）</label>' +
+          '<input id="evalMax" type="number" min="20" max="150" step="10" value="150" style="width:120px"></div>' +
+        '<button class="btn" id="evalRun">运行统计评测</button>' +
+        '<button class="btn ghost" id="driftRun">刷新漂移监控</button>' +
+        '<button class="btn ghost" id="evalRefresh">刷新模型卡 / 注册表</button>' +
+        '<span class="card-note" style="margin-left:auto">评测中心：统计显著性 + 参数不确定性 + 漂移监控 + 版本治理；时间前向逐场重训，无未来信息</span>' +
+      '</div>' +
+      card('模型卡', '当前拟合模型的结构 / 超参 / 参数不确定性 / 叠加层',
+        '<div id="mcBody">' + evalPlaceholder('读取模型卡…') + '</div>', 'span-12') +
+      card('统计评测', '95% Bootstrap 置信区间 · Diebold-Mariano 检验 · ECE / 可靠度 / 月度稳定性',
+        '<div id="benchBody">' + evalPlaceholder('点击「运行统计评测」计算（首次约 3 秒，10 分钟内缓存）') + '</div>', 'span-12') +
+      card('漂移监控', '数据时效 / 分布偏移 / 性能漂移 / 校准漂移 · 只提示复核不改模型',
+        '<div id="driftBody">' + evalPlaceholder('点击「刷新漂移监控」检查（复用统计评测缓存）') + '</div>', 'span-12') +
+      card('模型版本注册中心', '版本快照 + Champion 标记 · 本地 数据/模型注册表.json',
+        '<div id="regBody">' + evalPlaceholder('读取注册表…') + '</div>', 'span-12') +
+      '<div class="toolbar" style="margin-top:14px">' +
+        '<div class="field"><label>逐场回测 · 起始日期（留空 = 最后 1/4 场）</label>' +
           '<input id="btStart" placeholder="YYYY-MM-DD" style="width:150px"></div>' +
         '<div class="field"><label>回测场次（留出期内均匀抽样）</label>' +
           '<input id="btMax" type="number" min="10" max="300" step="10" value="50" style="width:100px"></div>' +
-        '<button class="btn" id="btRun">开始回测</button>' +
+        '<button class="btn ghost" id="btRun">开始逐场回测</button>' +
         '<span class="card-note" style="margin-left:auto">逐场只用「该场之前」的数据重训，无未来信息泄漏；默认 50 场在留出期内按时间均匀抽样</span>' +
       '</div>' +
       '<div id="btBody"><div class="empty"><span class="big">↻</span>' +
-        '<div>点击「开始回测」验证模型是否有预测能力</div>' +
+        '<div>点击「开始逐场回测」查看逐场比分 / 概率校准明细</div>' +
         '<div style="font-size:11.5px">场次越多耗时越长，建议先跑 50 场；抽样覆盖整个留出期</div></div></div>';
 
     $('#btRun').addEventListener('click', runBacktest);
+    $('#evalRun').addEventListener('click', runModelBenchmark);
+    $('#driftRun').addEventListener('click', runModelDrift);
+    $('#evalRefresh').addEventListener('click', () => { loadModelCard(); loadRegistry(); });
+    loadModelCard();
+    loadRegistry();
   }
 
+  async function loadModelCard() {
+    const box = $('#mcBody');
+    if (!box || evalState.busy.card) return;
+    let req;
+    try { req = evalRequest(); } catch (e) {
+      box.innerHTML = '<div class="error-box">' + esc(e.message) + '</div>';
+      return;
+    }
+    evalState.busy.card = true;
+    box.innerHTML = evalPlaceholder('读取模型卡…');
+    try {
+      const d = await api('/api/model/card', req, { timeout: 60000 });
+      evalState.card = d;
+      if ($('#mcBody')) renderModelCard(d);
+    } catch (e) {
+      if ($('#mcBody')) $('#mcBody').innerHTML = '<div class="error-box">' + esc(e.message) + '</div>';
+    } finally {
+      evalState.busy.card = false;
+    }
+  }
+
+  function renderModelCard(d) {
+    const box = $('#mcBody');
+    if (!box) return;
+    const s = d.structure || {}, hp = d.hyperparams || {}, un = d.uncertainty || {};
+    const ps = un.paramSe || {};
+    const ex = d.experts || {};
+    const uncTeams = (arr) => (arr && arr.length)
+      ? arr.map((x) => '<span class="pill">' + esc(x.team) + ' <b>' + num(x.se, 3) + '</b></span>').join(' ')
+      : '<span class="card-note">—</span>';
+    box.innerHTML = '<div class="metric-grid">' +
+      '<div class="metric"><div class="k">数据</div><div class="v">' + (d.dataMatches || 0) + ' 场</div>' +
+        '<div class="s">' + (d.dataTeams || 0) + ' 队 · ' + esc(d.dataFrom || '—') + ' → ' + esc(d.dataTo || '—') + '</div></div>' +
+      '<div class="metric"><div class="k">联赛场均</div><div class="v">' + num(s.leagueAvg, 2) + '</div>' +
+        '<div class="s">主场优势 ×' + num(s.homeAdvMult, 3) + ' · ρ ' + num(s.rho, 3) + ' · 平局校准 ×' + num(s.drawBoost, 2) + '</div></div>' +
+      '<div class="metric"><div class="k">超参</div><div class="v">' + num(hp.halfLife, 0) + 'd</div>' +
+        '<div class="s">半衰期 · ridge ' + num(hp.ridge, 2) + ' · ' + (hp.homeAwaySplit ? '主客拆分开' : '主客拆分关') + '</div></div>' +
+      '<div class="metric"><div class="k">对数似然</div><div class="v">' + num(s.loglik, 2) + '</div>' +
+        '<div class="s">拟合 ' + esc(s.fittedAt || '—') + '</div></div>' +
+      '<div class="metric"><div class="k">参数标准误</div><div class="v">' + num(ps.avgAttack, 3) + '</div>' +
+        '<div class="s">μ ' + num(ps.mu, 4) + ' · 主优 ' + num(ps.home_adv, 4) + ' · 防守 ' + num(ps.avgDefense, 3) + '</div></div>' +
+      '<div class="metric ' + (ex.trained ? 'good' : 'warn') + '"><div class="k">叠加层</div><div class="v">' +
+        (ex.trained ? '专家已训练' : '专家未训练') + '</div>' +
+        '<div class="s">AI 融合层 ' + (ex.aiTrained ? '已训练' : '未训练') + ' · ' + esc(ex.trainedAt || '—') + '</div></div>' +
+      '</div>' +
+      '<div class="health-list">' +
+        '<div class="health-row"><span class="pill">进攻参数最不确定</span><span>' + uncTeams(un.mostUncertainAttack) + '</span></div>' +
+        '<div class="health-row"><span class="pill">防守参数最不确定</span><span>' + uncTeams(un.mostUncertainDefense) + '</span></div>' +
+      '</div>' +
+      '<p class="card-note" style="margin:10px 0 0">' + esc(un.note || d.note || '') + '</p>';
+  }
+
+  async function runModelBenchmark() {
+    const btn = $('#evalRun');
+    const box = $('#benchBody');
+    if (!box || evalState.busy.bench) return;
+    let req;
+    try { req = evalRequest({ maxTests: evalMaxTests() }); } catch (e) { toast(e.message, true); return; }
+    evalState.busy.bench = true;
+    if (btn) { btn.disabled = true; btn.textContent = '评测中…'; }
+    box.innerHTML = evalPlaceholder('正在逐场重训并做 Bootstrap / Diebold-Mariano 检验，请稍候…');
+    try {
+      const d = await api('/api/model/benchmark', req, { timeout: 180000 });
+      evalState.benchmark = d;
+      if ($('#benchBody')) renderModelBenchmark(d);
+      toast('统计评测完成：' + d.n + ' 场，p = ' + num(d.significance && d.significance.pValue, 4));
+    } catch (e) {
+      if ($('#benchBody')) $('#benchBody').innerHTML = '<div class="error-box">' + esc(e.message) + '</div>';
+      toast(e.message, true);
+    } finally {
+      evalState.busy.bench = false;
+      if (btn) { btn.disabled = false; btn.textContent = '运行统计评测'; }
+    }
+  }
+
+  function renderModelBenchmark(d) {
+    const box = $('#benchBody');
+    if (!box) return;
+    const m = d.metrics || {};
+    const ci = d.ci95 || {};
+    const sig = d.significance || {};
+    const rel = d.reliability || {};
+    const st = d.stability || {};
+    const imp = (m.improvement || 0) * 100;
+    const ciP = (x) => (x && x.low != null) ? pct(x.low, 0) + ' ~ ' + pct(x.high, 0) : '—';
+    const ciN = (x) => (x && x.low != null) ? num(x.low, 3) + ' ~ ' + num(x.high, 3) : '—';
+    const sigOk = !!sig.significant;
+    const sigBetter = sig.better === 'model';
+    const sigCls = sigOk ? (sigBetter ? 'green' : 'red') : 'gold';
+    const sigLabel = sigOk ? (sigBetter ? '显著优于基准' : '显著劣于基准') : '差异不显著';
+
+    const metrics = '<div class="metric-grid">' +
+      '<div class="metric ' + (imp > 0 ? 'good' : 'bad') + '"><div class="k">1X2 对数损失</div>' +
+        '<div class="v">' + num(m.ll1x2, 4) + '</div>' +
+        '<div class="s">基准 ' + num(m.llBase, 4) + ' · 改善 ' + signed(imp, 2) + '% · 95% CI ' + ciN(ci.ll1x2) + '</div></div>' +
+      '<div class="metric ' + (m.acc1x2 >= 0.5 ? 'good' : 'warn') + '"><div class="k">1X2 命中率</div>' +
+        '<div class="v">' + pct(m.acc1x2) + '</div>' +
+        '<div class="s">95% CI ' + ciP(ci.acc1x2) + '</div></div>' +
+      '<div class="metric ' + ((m.ece1x2 != null && m.ece1x2 < 0.08) ? 'good' : 'warn') + '"><div class="k">ECE 校准误差</div>' +
+        '<div class="v">' + num(m.ece1x2, 4) + '</div>' +
+        '<div class="s">越小越好 · 10 个置信度桶</div></div>' +
+      '<div class="metric"><div class="k">Brier 分数</div><div class="v">' + num(m.brier1x2, 4) + '</div>' +
+        '<div class="s">95% CI ' + ciN(ci.brier1x2) + '</div></div>' +
+      '<div class="metric ' + (m.accOU >= 0.5 ? 'good' : 'warn') + '"><div class="k">大小球命中</div>' +
+        '<div class="v">' + pct(m.accOU) + '</div>' +
+        '<div class="s">llOU ' + num(m.llOU, 4) + ' · 95% CI ' + ciN(ci.llOU) + '</div></div>' +
+      '<div class="metric"><div class="k">双方进球 / 让球</div><div class="v">' + pct(m.accBtts) + ' / ' + pct(m.accHcap) + '</div>' +
+        '<div class="s">比分 Top1 ' + pct(m.accScore1) + ' · Top3 ' + pct(m.accScore3) + '</div></div>' +
+      '<div class="metric"><div class="k">评测样本</div><div class="v">' + (d.n || 0) + ' 场</div>' +
+        '<div class="s">' + esc(d.startDate || '—') + ' → ' + esc(d.endDate || '—') + '</div></div>' +
+      '<div class="metric"><div class="k">耗时</div><div class="v">' + ((d.elapsedMs || 0) / 1000).toFixed(1) + 's</div>' +
+        '<div class="s">' + (d.cached ? '命中缓存' : '实时计算') + ' · 模型版本 v' + esc(String(d.modelVersion || '')) + '</div></div>' +
+      '</div>';
+
+    const sigBlock = '<div class="eval-sig">' +
+      '<div class="eval-sig-head"><span class="pill ' + sigCls + '">' + sigLabel + '</span>' +
+        '<b>Diebold-Mariano 检验</b><span class="card-note">对比 ' + esc(sig.benchmark || '固定基准') + '</span></div>' +
+      '<div class="eval-sig-body">平均损失差 <b>' + num(sig.meanDiff, 4) + '</b>（负值 = 模型更好） · ' +
+        '统计量 <b>' + num(sig.dmStat, 3) + '</b> · p 值 <b>' + num(sig.pValue, 4) + '</b> · ' +
+        'Newey-West lag ' + esc(String(sig.lag != null ? sig.lag : '—')) + ' · ' +
+        (sigOk ? 'p &lt; 0.05，在回测窗口内' + (sigBetter ? '模型显著优于基准' : '基准显著优于模型')
+          : '未达统计显著（p ≥ 0.05 或样本不足）') + '</div></div>';
+
+    const relNames = [['home', '主胜'], ['draw', '平局'], ['away', '客胜'], ['over25', '大 2.5 球'], ['btts', '双方进球']];
+    const relRows = relNames.map(([k, name]) => {
+      const r = rel[k];
+      if (!r) return '';
+      const dv = r.diff || 0;
+      const cls = Math.abs(dv) < 0.06 ? 'pos' : (Math.abs(dv) > 0.12 ? 'neg' : '');
+      return '<tr><td class="strong">' + name + '</td>' +
+        '<td class="mono dim">' + (r.n == null ? '—' : r.n) + '</td>' +
+        '<td class="mono">' + pct(r.predicted) + '</td>' +
+        '<td class="mono strong">' + pct(r.actual) + '</td>' +
+        '<td class="mono ' + cls + '">' + (dv >= 0 ? '+' : '') + (dv * 100).toFixed(1) + ' pp</td></tr>';
+    }).join('');
+    const eceRows = (d.eceBuckets || []).map((b) =>
+      '<tr><td class="mono">' + esc(b.label) + '</td><td class="mono">' + b.n + '</td>' +
+      '<td class="mono">' + pct(b.confidence) + '</td><td class="mono strong">' + pct(b.accuracy) + '</td>' +
+      '<td class="mono ' + (Math.abs(b.gap) < 0.08 ? 'pos' : 'neg') + '">' +
+        (b.gap >= 0 ? '+' : '') + (b.gap * 100).toFixed(1) + ' pp</td></tr>').join('');
+    const monRows = (d.monthly || []).map((x) =>
+      '<tr><td class="mono strong">' + esc(x.month) + '</td><td class="mono">' + x.n + '</td>' +
+      '<td class="mono strong">' + num(x.ll1x2, 4) + '</td><td class="mono">' + pct(x.acc1x2) + '</td>' +
+      '<td class="mono">' + num(x.brier1x2, 4) + '</td><td class="mono">' + num(x.llOU, 4) + '</td>' +
+      '<td class="mono">' + pct(x.accOU) + '</td><td class="mono">' + pct(x.accBtts) + '</td></tr>').join('');
+    const stab = '<p class="card-note" style="margin:10px 0 0">覆盖 ' + (st.months || 0) +
+      ' 个月：月度对数损失 ' + num(st.ll1x2Min, 4) + ' ~ ' + num(st.ll1x2Max, 4) +
+      '（标准差 ' + num(st.ll1x2Std, 4) + '），月命中率 ' + pct(st.acc1x2Min, 0) + ' ~ ' + pct(st.acc1x2Max, 0) +
+      '；最新月份 ' + esc(st.latestMonth || '—') + '。</p>';
+
+    box.innerHTML = metrics + sigBlock +
+      '<div class="eval-cols">' +
+        '<div><div class="eval-sub-title">可靠度（预测均值 vs 实际频率）</div>' +
+          '<div class="table-wrap"><table class="data">' +
+          '<thead><tr><th>指标</th><th>场次</th><th>预测均值</th><th>实际频率</th><th>偏差</th></tr></thead>' +
+          '<tbody>' + relRows + '</tbody></table></div></div>' +
+        '<div><div class="eval-sub-title">ECE 校准分桶</div>' +
+          '<div class="table-wrap"><table class="data">' +
+          '<thead><tr><th>置信度桶</th><th>场次</th><th>平均置信度</th><th>实际命中</th><th>偏差</th></tr></thead>' +
+          '<tbody>' + (eceRows || '<tr><td colspan="5" class="dim">暂无</td></tr>') + '</tbody></table></div></div>' +
+      '</div>' +
+      '<div class="eval-sub-title" style="margin-top:14px">月度稳定性</div>' +
+      '<div class="table-wrap"><table class="data">' +
+      '<thead><tr><th>月份</th><th>场次</th><th>1X2 对数损失</th><th>1X2 命中</th><th>Brier</th><th>O/U 对数损失</th><th>大小球命中</th><th>BTTS 命中</th></tr></thead>' +
+      '<tbody>' + (monRows || '<tr><td colspan="8" class="dim">暂无</td></tr>') + '</tbody></table></div>' +
+      stab +
+      '<p class="card-note" style="margin:10px 0 0">' + esc(d.note || '') + '</p>';
+  }
+
+  async function runModelDrift() {
+    const btn = $('#driftRun');
+    const box = $('#driftBody');
+    if (!box || evalState.busy.drift) return;
+    let req;
+    try { req = evalRequest({ maxTests: evalMaxTests() }); } catch (e) { toast(e.message, true); return; }
+    evalState.busy.drift = true;
+    if (btn) { btn.disabled = true; btn.textContent = '检查中…'; }
+    box.innerHTML = evalPlaceholder('正在检查数据时效、分布偏移、性能与校准漂移…');
+    try {
+      const d = await api('/api/model/drift', req, { timeout: 180000 });
+      evalState.drift = d;
+      if ($('#driftBody')) renderModelDrift(d);
+      toast('漂移检查完成：' + ((d.status && d.status.label) || '—'));
+    } catch (e) {
+      if ($('#driftBody')) $('#driftBody').innerHTML = '<div class="error-box">' + esc(e.message) + '</div>';
+      toast(e.message, true);
+    } finally {
+      evalState.busy.drift = false;
+      if (btn) { btn.disabled = false; btn.textContent = '刷新漂移监控'; }
+    }
+  }
+
+  function renderModelDrift(d) {
+    const box = $('#driftBody');
+    if (!box) return;
+    const st = d.status || {};
+    const dt = d.data || {};
+    const dd = d.dataDrift || {};
+    const pf = d.performance || {};
+    const pd = pf.perfDrift || null;
+    const levelCls = st.level === 'critical' ? 'red' : (st.level === 'warn' ? 'gold' : 'green');
+    const levelLabel = st.label || (st.level === 'critical' ? '预警' : st.level === 'warn' ? '关注' : '健康');
+    const alerts = d.alerts || [];
+    const alertHtml = alerts.length
+      ? '<div class="health-list">' + alerts.map((a) =>
+          '<div class="health-row"><span class="pill ' + (a.level === 'critical' ? 'red' : 'gold') + '">' +
+            esc(a.title || a.code) + '</span><span>' + esc(a.detail || '') + '</span></div>').join('') + '</div>'
+      : '<div class="health-ok">✓ 没有发现漂移告警：数据时效、分布与模型表现均在阈值内</div>';
+    let maxCalib = null;
+    if (pf.reliability) {
+      Object.keys(pf.reliability).forEach((k) => {
+        const r = pf.reliability[k];
+        if (r && r.diff != null) maxCalib = Math.max(maxCalib == null ? 0 : maxCalib, Math.abs(r.diff));
+      });
+    }
+    const daysCls = (dt.lastMatchDaysAgo != null && dt.lastMatchDaysAgo > 30) ? 'bad'
+      : (dt.lastMatchDaysAgo != null && dt.lastMatchDaysAgo > 14) ? 'warn' : 'good';
+    const metrics = '<div class="metric-grid">' +
+      '<div class="metric ' + daysCls + '"><div class="k">最近比赛</div><div class="v">' +
+        (dt.lastMatchDaysAgo == null ? '—' : dt.lastMatchDaysAgo + ' 天前') + '</div>' +
+        '<div class="s">' + esc(dt.endDate || '—') + '</div></div>' +
+      '<div class="metric"><div class="k">数据规模</div><div class="v">' + (dt.n || 0) + ' 场</div>' +
+        '<div class="s">' + (dt.teams || 0) + ' 队 · ' + esc(dt.startDate || '—') + ' → ' + esc(dt.endDate || '—') + '</div></div>' +
+      '<div class="metric"><div class="k">数据指纹</div><div class="v" style="font-size:15px">' + esc(dt.fingerprint || '—') +
+        '</div><div class="s">SHA-256 前 16 位</div></div>' +
+      '<div class="metric"><div class="k">场均进球偏移</div><div class="v">' + signed(dd.goalsShift, 2) + '</div>' +
+        '<div class="s">全量 ' + num(dt.avgGoals, 2) + ' · 最近 ' + (dd.window || 0) + ' 场 ' + num(dt.recentAvgGoals, 2) + '</div></div>' +
+      '<div class="metric"><div class="k">主胜率偏移</div><div class="v">' + signed((dd.homeRateShift || 0) * 100, 1) + ' pp</div>' +
+        '<div class="s">全量 ' + pct(dt.homeRate) + ' · 最近 ' + pct(dt.recentHomeRate) + '</div></div>' +
+      '<div class="metric"><div class="k">性能漂移（最新月）</div><div class="v">' +
+        (pd ? signed(pd.delta, 3) : '—') + '</div>' +
+        '<div class="s">' + (pd ? esc(pd.month) + ' LL ' + num(pd.latestLL, 4) + ' vs 此前 ' + num(pd.baselineLL, 4) : '无可用评测') + '</div></div>' +
+      '<div class="metric"><div class="k">最大校准偏差</div><div class="v">' +
+        (maxCalib == null ? '—' : (maxCalib * 100).toFixed(1) + ' pp') + '</div>' +
+        '<div class="s">5 项可靠度 |实际 − 预测|</div></div>' +
+      '<div class="metric ' + (st.level === 'ok' ? 'good' : st.level === 'critical' ? 'bad' : 'warn') + '">' +
+        '<div class="k">总体状态</div><div class="v">' + esc(levelLabel) + '</div>' +
+        '<div class="s">' + alerts.length + ' 条告警 · 只提示复核</div></div>' +
+      '</div>';
+    box.innerHTML = '<div class="health-row" style="border-bottom:none;padding-top:0">' +
+        '<span class="pill ' + levelCls + '">● ' + esc(levelLabel) + '</span>' +
+        '<span class="card-note">评测样本 ' +
+          (pf.available ? (pf.n + ' 场（' + (pf.startDate || '') + ' → ' + (pf.endDate || '') + '）') : '暂无') +
+          ' · 检查时间 ' + esc(d.generatedAt || '—') + '</span></div>' +
+      metrics + alertHtml +
+      '<p class="card-note" style="margin:10px 0 0">' + esc(d.note || '漂移监控只提示复核，不会自动改动模型或数据。') + '</p>';
+  }
+
+  async function loadRegistry() {
+    const box = $('#regBody');
+    if (!box || evalState.busy.registry) return;
+    evalState.busy.registry = true;
+    box.innerHTML = evalPlaceholder('读取注册表…');
+    try {
+      const d = await api('/api/model/registry');
+      evalState.registry = d;
+      if ($('#regBody')) renderRegistry(d);
+    } catch (e) {
+      if ($('#regBody')) $('#regBody').innerHTML = '<div class="error-box">' + esc(e.message) + '</div>';
+    } finally {
+      evalState.busy.registry = false;
+    }
+  }
+
+  function renderRegistry(d) {
+    const box = $('#regBody');
+    if (!box) return;
+    const versions = (d.registry && d.registry.versions) || [];
+    const rows = versions.slice().reverse().map((v) => {
+      const m = v.metrics || {};
+      const sig = v.significance || {};
+      const p = v.params || {};
+      const sigTxt = sig.significant
+        ? (sig.better === 'model' ? '显著优于基准' : '显著劣于基准')
+        : '不显著';
+      const sigCls = sig.significant ? (sig.better === 'model' ? 'green' : 'red') : 'gold';
+      const isChamp = !!v.champion;
+      return '<tr>' +
+        '<td><div class="strong">' + esc(v.label || v.id) +
+          (isChamp ? ' <span class="pill green">Champion</span>' : '') + '</div>' +
+          (v.notes ? '<div class="dim">' + esc(v.notes) + '</div>' : '') +
+          '<div class="dim mono">' + esc(v.id || '') + ' · ' + esc(v.createdAt || '') + '</div></td>' +
+        '<td class="mono">' + num(p.halfLife, 0) + 'd / ' + num(p.ridge, 2) +
+          '<div class="dim">ρ ' + num(p.rho, 3) + ' · ' + num(p.nMatches, 0) + ' 场</div></td>' +
+        '<td class="mono strong">' + num(m.ll1x2, 4) +
+          '<div class="dim">命中 ' + pct(m.acc1x2) + ' · ECE ' + num(m.ece1x2, 3) + '</div></td>' +
+        '<td class="mono">' + signed((m.improvement || 0) * 100, 2) + '%' +
+          '<div class="dim">n ' + (v.benchmarkN || m.n || '—') + '</div></td>' +
+        '<td><span class="pill ' + sigCls + '">' + sigTxt + '</span>' +
+          '<div class="dim mono">p ' + num(sig.pValue, 4) + '</div></td>' +
+        '<td class="mono dim">' + esc(v.fingerprint || '—') + '</td>' +
+        '<td>' +
+          '<button class="rf-btn" type="button" data-reg-champ="' + esc(v.id) + '"' +
+            (isChamp ? ' disabled' : '') + '>设为 Champion</button> ' +
+          '<button class="rf-btn" type="button" data-reg-del="' + esc(v.id) + '">删除</button>' +
+        '</td></tr>';
+    }).join('');
+    box.innerHTML =
+      '<div class="toolbar" style="margin:0 0 12px;padding:10px 12px">' +
+        '<div class="field" style="flex:1;min-width:180px"><label>登记说明（可选，当前模型 + 参数）</label>' +
+          '<input id="regLabel" maxlength="60" placeholder="例如：基线 halfLife=120 ridge=0.16" style="width:100%"></div>' +
+        '<button class="btn" id="regAdd">登记当前模型快照</button>' +
+        '<span class="card-note" style="margin-left:auto">共 ' + (d.count || 0) + ' 个版本 · Champion ' +
+          esc((d.champion && d.champion.label) || d.championId || '（无）') + ' · 存储 ' + esc(d.storage || '') + '</span>' +
+      '</div>' +
+      (versions.length
+        ? '<div class="table-wrap"><table class="data">' +
+          '<thead><tr><th>版本</th><th>超参 / 结构</th><th>评测指标</th><th>相对基准</th><th>显著性</th><th>数据指纹</th><th>操作</th></tr></thead>' +
+          '<tbody>' + rows + '</tbody></table></div>'
+        : evalPlaceholder('还没有登记的模型版本；点击「登记当前模型快照」会跑一次统计评测并保存指标与参数。')) +
+      '<p class="card-note" style="margin:10px 0 0">登记会复用 10 分钟内的统计评测缓存；注册表只做本地治理与对比留档，不会自动改动线上模型参数。</p>';
+
+    const addBtn = $('#regAdd');
+    if (addBtn) addBtn.addEventListener('click', registerModelVersion);
+    $$('#regBody [data-reg-champ]').forEach((b) => {
+      b.addEventListener('click', () => registryAction('champion', b.dataset.regChamp));
+    });
+    $$('#regBody [data-reg-del]').forEach((b) => {
+      b.addEventListener('click', () => registryAction('delete', b.dataset.regDel));
+    });
+  }
+
+  async function registerModelVersion() {
+    const btn = $('#regAdd');
+    if (!btn || evalState.busy.register) return;
+    let req;
+    try {
+      req = evalRequest({ maxTests: evalMaxTests(), label: ($('#regLabel') || {}).value || '' });
+    } catch (e) { toast(e.message, true); return; }
+    evalState.busy.register = true;
+    btn.disabled = true;
+    btn.textContent = '登记中…（复用评测缓存）';
+    try {
+      const r = await api('/api/model/registry', req, { timeout: 180000 });
+      toast('已登记版本 ' + ((r.version && r.version.id) || ''));
+      await loadRegistry();
+    } catch (e) {
+      toast('登记失败：' + e.message, true);
+    } finally {
+      evalState.busy.register = false;
+      if ($('#regAdd')) { $('#regAdd').disabled = false; $('#regAdd').textContent = '登记当前模型快照'; }
+    }
+  }
+
+  async function registryAction(kind, id) {
+    if (!id) return;
+    if (kind === 'delete' && !confirm('删除模型版本 ' + id + '？（若为 Champion 会自动提升最新的剩余版本）')) return;
+    const url = kind === 'champion' ? '/api/model/registry/champion' : '/api/model/registry/delete';
+    try {
+      const r = await api(url, { id: id });
+      if (kind === 'champion') toast('已设为 Champion：' + id);
+      else toast('已删除版本：' + id + (r.championId ? ' · 当前 Champion ' + r.championId : ''));
+      await loadRegistry();
+    } catch (e) {
+      toast('操作失败：' + e.message, true);
+    }
+  }
+
+  // ---------------------------------------------------------------- 回测
   async function runBacktest() {
     if (state.params.dataFile === MANUAL_KEY && state.matches.length < 30) {
       toast('回测至少需要 30 场（现在 ' + state.matches.length + ' 场）', true);
@@ -4586,7 +5264,7 @@
         ridge: state.params.ridge,
         maxTests: maxTests,
         start: start || null,
-      });
+      }, { timeout: 180000 });
       renderBacktest(r);
       toast('回测完成：' + r.n + ' 场，耗时 ' + (r.elapsedMs / 1000).toFixed(1) + ' 秒');
     } catch (e) {
@@ -4694,7 +5372,7 @@
     }
     const b64 = btoa(bin);
     try {
-      const res = await api('/api/upload', { name: file.name, data: b64 });
+      const res = await api('/api/upload', { name: file.name, data: b64 }, { timeout: 60000 });
       if (!res.added) {
         toast('已解析 ' + res.imported + ' 场，但都和数据库里的重复，没有新增');
         return;
@@ -4825,10 +5503,13 @@
   }
 
   // ---------------------------------------------------------------- AI 助手（大模型 + Agent）
-  // 后端：agent_graph.py（LangGraph 工作流 + AutoGen 审校 + RAG 检索）→ llm_agent.py（OpenAI 兼容客户端
-  // + 多步工具循环）+ agent_tools.py（11 个本地工具）+ knowledge_base.py（本地知识库）。
-  // 前端：流式读取 NDJSON 事件（workflow_start / rag_start / rag_end / llm_start / tool_start / tool_end /
-  // review_start / review_end / final / error），实时展示编排阶段、知识库命中与工具轨迹。
+  // 后端：agent_graph.py（意图规划 + LangGraph 工作流 + AutoGen 审校 + 质量自检 + RAG 检索）
+  // → llm_agent.py（OpenAI 兼容客户端 + 多步工具循环，同一步多工具并行）
+  // + agent_tools.py（15 个本地工具）+ knowledge_base.py（本地知识库，BM25F 检索）
+  // + prompt_templates.py（提示词模板工程）+ langchain_bridge.py（LCEL / BaseRetriever）
+  // + multimodal.py（图片校验/压缩/视觉转述）+ ai_glossary.py（AI 术语库）。
+  // 前端：流式读取 NDJSON 事件（workflow_start / plan / vision_start / vision_end / rag_start / rag_end /
+  // llm_start / tool_start / tool_end / review_start / review_end / quality / final / error），实时展示编排阶段、计划、图片转述、知识库命中与工具轨迹。
   const AI_TOOL_LABELS = {
     analyze_match: '比赛建模分析',
     get_team: '球队档案',
@@ -4840,7 +5521,11 @@
     get_player_stats: '球员榜',
     get_leagues: '联赛配置',
     get_data_overview: '数据概览',
+    get_model_performance: '模型回测评估',
+    get_model_benchmark: '模型统计评测',
+    get_model_drift: '模型漂移监控',
     search_knowledge_base: '知识库检索',
+    explain_ai_term: 'AI 术语解释',
   };
   const AI_ENGINE_LABELS = {
     auto: '自动',
@@ -4864,6 +5549,109 @@
     return AI_TOOL_LABELS[name] || name || '工具';
   }
 
+  // ---- 多模态：图片上传（本地校验 + 浏览器端缩放压缩，最多 4 张，单张 ≤ 4MB） ----
+  const AI_IMG_MAX = 4;
+  const AI_IMG_MAX_BYTES = 4 * 1024 * 1024;
+  const AI_IMG_MAX_SIDE = 1280;
+
+  function readFileAsDataUrl(file) {
+    return new Promise((resolve, reject) => {
+      const fr = new FileReader();
+      fr.onload = () => resolve(String(fr.result || ''));
+      fr.onerror = () => reject(new Error('读取图片失败'));
+      fr.readAsDataURL(file);
+    });
+  }
+
+  function downscaleImage(dataUrl, mime, maxSide) {
+    return new Promise((resolve) => {
+      if (mime === 'image/gif') { resolve(dataUrl); return; }
+      const img = new Image();
+      img.onload = () => {
+        let w = img.naturalWidth || img.width;
+        let h = img.naturalHeight || img.height;
+        if (!w || !h) { resolve(dataUrl); return; }
+        const scale = Math.min(1, maxSide / Math.max(w, h));
+        // 小图且体积不大时不重编码，避免无谓损失
+        if (scale === 1 && dataUrl.length <= 2 * 1024 * 1024) { resolve(dataUrl); return; }
+        w = Math.max(1, Math.round(w * scale));
+        h = Math.max(1, Math.round(h * scale));
+        try {
+          const cv = document.createElement('canvas');
+          cv.width = w; cv.height = h;
+          const ctx = cv.getContext('2d');
+          ctx.fillStyle = '#ffffff';
+          ctx.fillRect(0, 0, w, h);
+          ctx.drawImage(img, 0, 0, w, h);
+          resolve(cv.toDataURL('image/jpeg', 0.82));
+        } catch (err) { resolve(dataUrl); }
+      };
+      img.onerror = () => resolve(dataUrl);
+      img.src = dataUrl;
+    });
+  }
+
+  async function addAiImages(files) {
+    const list = Array.from(files || []);
+    if (!list.length) return;
+    const allowed = ['image/png', 'image/jpeg', 'image/webp', 'image/gif'];
+    let added = 0;
+    for (const f of list) {
+      if (state.ai.images.length >= AI_IMG_MAX) {
+        toast('一次最多上传 ' + AI_IMG_MAX + ' 张图片', true);
+        break;
+      }
+      const mime = String(f.type || '').toLowerCase();
+      if (allowed.indexOf(mime) < 0) {
+        toast('不支持的文件：' + (f.name || '') + '（仅支持 PNG / JPEG / WEBP / GIF）', true);
+        continue;
+      }
+      if (f.size > AI_IMG_MAX_BYTES) {
+        toast('图片过大（上限 4MB）：' + (f.name || ''), true);
+        continue;
+      }
+      try {
+        const raw = await readFileAsDataUrl(f);
+        const dataUrl = await downscaleImage(raw, mime, AI_IMG_MAX_SIDE);
+        const estBytes = Math.floor(dataUrl.length * 0.75);
+        if (estBytes > AI_IMG_MAX_BYTES) {
+          toast('压缩后仍超过 4MB：' + (f.name || ''), true);
+          continue;
+        }
+        state.ai.images.push({
+          id: 'img' + Date.now() + '_' + Math.random().toString(36).slice(2, 7),
+          name: f.name || '图片', bytes: estBytes, dataUrl,
+        });
+        added += 1;
+      } catch (e) {
+        toast('读取图片失败：' + ((e && e.message) || ''), true);
+      }
+    }
+    if (added) paintAiImages();
+  }
+
+  function removeAiImage(idx) {
+    const i = Number(idx);
+    if (!isFinite(i) || i < 0 || i >= state.ai.images.length) return;
+    state.ai.images.splice(i, 1);
+    paintAiImages();
+  }
+
+  function paintAiImages() {
+    const box = $('#aiImgChips');
+    if (!box) return;
+    const rows = state.ai.images || [];
+    box.innerHTML = rows.map((x, i) =>
+      '<span class="ai-img-chip">' +
+        '<img src="' + esc(x.dataUrl) + '" alt="">' +
+        '<span class="ai-img-name" title="' + esc(x.name) + '">' + esc(x.name) + '</span>' +
+        '<span class="ai-img-size">' + Math.max(1, Math.round((x.bytes || 0) / 1024)) + 'KB</span>' +
+        '<button type="button" class="ai-img-x" data-act="ai-img-remove" data-i="' + i + '" title="移除">×</button>' +
+      '</span>').join('');
+    const bar = $('#aiAttachBar');
+    if (bar) bar.classList.toggle('has-imgs', rows.length > 0);
+  }
+
   function loadAiHistory() {
     try {
       const raw = localStorage.getItem(AI_LS_KEY);
@@ -4881,6 +5669,8 @@
           usage: m.usage || null,
           model: m.model || '',
           truncated: !!m.truncated,
+          plan: m.plan || null,
+          quality: m.quality || null,
         }));
     } catch (e) { return []; }
   }
@@ -4892,6 +5682,8 @@
         trace: Array.isArray(m.trace) ? m.trace : [],
         steps: m.steps, usage: m.usage || null, model: m.model || '',
         truncated: !!m.truncated,
+        plan: m.plan || null,
+        quality: m.quality || null,
       }));
       localStorage.setItem(AI_LS_KEY, JSON.stringify(arr));
     } catch (e) { /* 忽略 */ }
@@ -4911,9 +5703,15 @@
         '<div class="ai-chat">' +
           '<div class="ai-msgs" id="aiMsgs"></div>' +
           '<div class="ai-quick" id="aiQuick"></div>' +
+          '<div class="ai-attach" id="aiAttachBar">' +
+            '<input type="file" id="aiImgInput" accept="image/png,image/jpeg,image/webp,image/gif" multiple hidden>' +
+            '<button class="ai-attach-btn" type="button" data-act="ai-pick-image" title="上传比赛截图 / 图片，由视觉模型转述后交给 Agent">＋ 图片</button>' +
+            '<span class="ai-attach-hint">多模态：最多 4 张图片（PNG / JPEG / WEBP / GIF，单张 ≤ 4MB），视觉模型转述后交给 Agent 分析</span>' +
+            '<div class="ai-img-chips" id="aiImgChips"></div>' +
+          '</div>' +
           '<div class="ai-input-row">' +
             '<textarea id="aiInput" class="ai-input" rows="1" spellcheck="false" ' +
-              'placeholder="问点什么，例如：曼城 vs 阿森纳这场怎么看？ / 帮我查英超积分榜和射手榜"></textarea>' +
+              'placeholder="问点什么，例如：曼城 vs 阿森纳这场怎么看？ / 解释一下 LangChain LCEL / 也可以点「＋ 图片」上传截图"></textarea>' +
             '<button class="ai-send" id="aiSend" type="button" data-act="ai-send">发送</button>' +
           '</div>' +
           '<div class="ai-foot" id="aiFoot"></div>' +
@@ -4942,6 +5740,10 @@
         '<select class="select" id="aiEngine"></select></label>' +
       '<label class="ai-field"><span>知识库检索增强（RAG）</span>' +
         '<select class="select" id="aiRag"><option value="1">启用（推荐）</option><option value="0">关闭</option></select></label>' +
+      '<label class="ai-field"><span>视觉模型（多模态，留空复用主模型）</span>' +
+        '<input class="text-input" id="aiVisionModel" spellcheck="false" autocomplete="off" placeholder="留空则复用上面的模型（需支持图片输入）"></label>' +
+      '<label class="ai-field"><span>多模态图片理解</span>' +
+        '<select class="select" id="aiVisionEnabled"><option value="1">启用（推荐）</option><option value="0">关闭</option></select></label>' +
       '<label class="ai-field ai-field-wide"><span>自定义系统提示词（可选，留空使用内置足球分析助手规则）</span>' +
         '<textarea class="text-input ai-prompt" id="aiPrompt" rows="3" spellcheck="false" placeholder="留空即使用默认提示词"></textarea></label>' +
     '</div>' +
@@ -4952,7 +5754,9 @@
       '<span class="ai-cfg-status" id="aiCfgStatus"></span>' +
     '</div>' +
     '<p class="ai-cfg-note">支持 DeepSeek / 通义千问（DashScope 兼容模式）/ OpenAI / Kimi / 本地 Ollama（本机地址可免 Key）及任何 OpenAI 兼容的 /chat/completions 接口；' +
-      '编排引擎可选用 LangGraph 工作流与 AutoGen 审校智能体（可选依赖见 <code>requirements.txt</code>，未安装时自动回退经典循环），RAG 检索本地「知识库」；' +
+      '编排引擎包含意图规划、LangGraph 工作流、并行工具调用（15 个本地工具，含 AI 术语解释）、AutoGen 审校与质量自检（可选依赖见 <code>requirements.txt</code>，未安装时自动回退经典循环）；' +
+      'RAG 检索本地「知识库」（LangChain BaseRetriever / Runnable + BM25F），提示词由集中模板工程 <code>prompt_templates.py</code> 管理（{变量} 渲染预览）；' +
+      '多模态支持上传比赛截图 / 图片由视觉模型（或主模型）转述后注入对话；AI 术语库内置 57 个术语，可对话提问「解释一下 RAG」或到「AI 能力栈」Tab 浏览；' +
       'Key 仅写入本机 <code>数据/大模型配置.json</code>。环境变量 <code>FOOTDAD_LLM_BASE_URL</code> / <code>FOOTDAD_LLM_API_KEY</code> / <code>FOOTDAD_LLM_MODEL</code> 优先级更高。</p>';
   }
 
@@ -4966,6 +5770,7 @@
     }
     paintAiQuick();
     paintAiMessages(true);
+    paintAiImages();
     if (state.ai.config) {
       paintAiConfig();
       paintAiFoot();
@@ -5037,6 +5842,10 @@
     }
     const ragSel = $('#aiRag');
     if (ragSel) ragSel.value = cfg.rag_enabled === false ? '0' : '1';
+    const vmEl = $('#aiVisionModel');
+    if (vmEl) vmEl.value = cfg.vision_model || '';
+    const veEl = $('#aiVisionEnabled');
+    if (veEl) veEl.value = cfg.vision_enabled === false ? '0' : '1';
     $('#aiPrompt').value = cfg.system_prompt || '';
     const panel = $('#aiCfg');
     if (panel) panel.hidden = !state.ai.configOpen;
@@ -5101,6 +5910,8 @@
       max_steps: parseInt(val('aiSteps') || '6', 10),
       engine: val('aiEngine') || 'auto',
       rag_enabled: val('aiRag') !== '0',
+      vision_model: String(val('aiVisionModel')).trim(),
+      vision_enabled: val('aiVisionEnabled') !== '0',
       system_prompt: String(val('aiPrompt')).trim(),
     };
     if (!isFinite(body.temperature)) body.temperature = 0.4;
@@ -5140,7 +5951,7 @@
     if (btn) { btn.disabled = true; btn.textContent = '测试中…'; }
     if (status) { status.className = 'ai-cfg-status'; status.textContent = '正在请求模型接口（最多约 30 秒）…'; }
     try {
-      const r = await api('/api/ai/test', aiConfigFormBody());
+      const r = await api('/api/ai/test', aiConfigFormBody(), { timeout: 45000 });
       if (status) {
         status.className = 'ai-cfg-status ok';
         status.textContent = '连接成功 · ' + (r.model || '') +
@@ -5176,15 +5987,16 @@
     const hasPair = f && f.home && f.away;
     return '<div class="ai-welcome">' +
       '<div class="ai-welcome-title">AI 足球分析助手</div>' +
-      '<div class="ai-welcome-text">我会先检索本地知识库（RAG）并调用本地模型工具（比赛建模、球队档案、积分榜、球员榜、赛前情报等）拿到真实数据，再结合你的问题给出带依据与来源标注的中文解读。' +
+      '<div class="ai-welcome-text">我会先规划分析路径 → 检索本地知识库（RAG，LangChain Runnable）→ 调用 15 个本地工具（比赛建模、球队档案、积分榜、球员榜、赛前情报、模型回测与统计评测、漂移监控、AI 术语解释等）拿真实数据；支持上传比赛截图 / 图片，由视觉模型转述后注入对话（多模态）；必要时由 AutoGen 审校并做质量自检，再给出带依据与来源标注的中文解读。' +
         (cfg && !cfg.configured
           ? '<br><b class="ai-gold">当前还没配置大模型</b>：点右上角「模型配置」填写 API 地址 / 模型 / API Key 并保存，或填入本机 Ollama 地址。'
           : '') +
       '</div>' +
       '<div class="ai-welcome-tips">' +
         (hasPair ? '<span class="pill">当前对阵：<b>' + esc(f.home) + ' vs ' + esc(f.away) + '</b></span>' : '') +
-        '<span class="pill">11 个本地工具</span><span class="pill">LangGraph 编排</span>' +
-        '<span class="pill">AutoGen 审校</span><span class="pill">RAG 知识库</span><span class="pill">流式工具轨迹</span>' +
+        '<span class="pill">15 个本地工具</span><span class="pill">意图规划</span><span class="pill">LangGraph 编排</span>' +
+        '<span class="pill">AutoGen 审校</span><span class="pill">RAG 知识库</span><span class="pill">LangChain LCEL</span>' +
+        '<span class="pill">提示词模板</span><span class="pill">多模态图片</span><span class="pill">AI 术语库</span><span class="pill">质量自检</span>' +
       '</div>' +
     '</div>';
   }
@@ -5228,7 +6040,12 @@
     if (!state.ai.messages.length && !state.ai.live) parts.push(aiWelcomeHtml());
     state.ai.messages.forEach((m, i) => {
       if (m.role === 'user') {
-        parts.push('<div class="ai-msg user"><div class="ai-bubble">' + esc(m.content) + '</div></div>');
+        const imgs = Array.isArray(m.images) && m.images.length
+          ? '<div class="ai-msg-imgs">' + m.images.map((im) =>
+              '<img src="' + esc(im && im.dataUrl ? im.dataUrl : '') + '" alt="">').join('') + '</div>'
+          : '';
+        parts.push('<div class="ai-msg user"><div class="ai-bubble">' +
+          (m.content ? esc(m.content) : '') + imgs + '</div></div>');
         return;
       }
       const hasTrace = Array.isArray(m.trace) && m.trace.length;
@@ -5240,14 +6057,23 @@
       }
       const metaBits = [];
       if (m.engine) metaBits.push(aiEngineDesc(m.engine));
+      if (m.plan && m.plan.label) metaBits.push('意图 ' + m.plan.label);
       if (m.steps) metaBits.push('工具步数 ' + m.steps);
       if (m.rag && m.rag.enabled) {
         const nh = (m.rag.hits || []).length;
         metaBits.push(nh ? 'RAG ' + nh + ' 条' : 'RAG 无命中');
       }
+      if (m.multimodal && m.multimodal.count) {
+        metaBits.push('多模态 ' + (m.multimodal.ok || 0) + '/' + m.multimodal.count + ' 张' +
+          (m.multimodal.ms ? ' · ' + m.multimodal.ms + ' ms' : ''));
+      }
       if (m.review && m.review.engine) {
         metaBits.push(m.review.ok ? (m.review.changed ? 'AutoGen 已修订' : 'AutoGen 审校通过')
           : 'AutoGen 未完成');
+      }
+      if (m.quality && m.quality.score != null) {
+        const nIssues = Array.isArray(m.quality.issues) ? m.quality.issues.length : 0;
+        metaBits.push('质量自检 ' + m.quality.score + (nIssues ? ' · ' + nIssues + ' 项提示' : ''));
       }
       if (m.model) metaBits.push(m.model);
       if (m.usage && (m.usage.prompt_tokens || m.usage.completion_tokens || m.usage.total_tokens)) {
@@ -5264,9 +6090,14 @@
       const refsHtml = cites.length
         ? '<div class="ai-refs"><b>知识库参考：</b>' + cites.map((t) => '<span class="ai-ref-chip">' + esc(t) + '</span>').join('') + '</div>'
         : '';
+      const qIssues = (m.quality && Array.isArray(m.quality.issues)) ? m.quality.issues : [];
+      const qualityHtml = qIssues.length
+        ? '<div class="ai-warn">质量自检 ' + esc(String(m.quality.score != null ? m.quality.score : '')) +
+          ' 分：' + qIssues.map((x) => esc(String((x && x.message) || (x && x.code) || ''))).join('；') + '</div>'
+        : '';
       parts.push('<div class="ai-msg assistant">' +
         '<div class="ai-role">AI 助手</div>' +
-        '<div class="ai-bubble">' + body + refsHtml +
+        '<div class="ai-bubble">' + body + qualityHtml + refsHtml +
           (metaBits.length ? '<div class="ai-meta">' + esc(metaBits.join(' · ')) + '</div>' : '') +
         '</div>' +
         (hasTrace ? aiTraceHtml(m.trace, i, !!state.ai.traceOpen[i], false) : '') +
@@ -5276,6 +6107,9 @@
       const lv = state.ai.live;
       const lvTags = [];
       if (lv.engine) lvTags.push(aiEngineDesc(lv.engine));
+      if (lv.plan && lv.plan.label) lvTags.push('意图 ' + lv.plan.label);
+      if (lv.vision && lv.vision.running) lvTags.push('多模态转述中 · ' + lv.vision.count + ' 张');
+      else if (lv.vision && lv.vision.done) lvTags.push('多模态 ' + (lv.vision.ok || 0) + '/' + lv.vision.count + ' 张');
       if (lv.rag && lv.rag.done) {
         lvTags.push(lv.rag.hits && lv.rag.hits.length
           ? 'RAG 命中 ' + lv.rag.hits.length + ' 条'
@@ -5289,12 +6123,20 @@
         ? '<div class="ai-live-rag">命中：' + lv.rag.hits.slice(0, 4).map((h) =>
           esc(h.title || '') + (h.heading && h.heading !== h.title ? ' / ' + esc(h.heading) : '')).join('；') + '</div>'
         : '';
+      const lvPlan = (lv.plan && Array.isArray(lv.plan.steps) && lv.plan.steps.length)
+        ? '<div class="ai-live-rag">计划：' + lv.plan.steps.slice(0, 4).map((s) => esc(String(s))).join(' → ') + '</div>'
+        : '';
+      const lvVision = (lv.vision && lv.vision.done && lv.vision.count)
+        ? '<div class="ai-live-rag">图片：' + (lv.vision.failed
+            ? '成功 ' + (lv.vision.ok || 0) + ' 张，失败 ' + lv.vision.failed + ' 张'
+            : '已转述 ' + lv.vision.count + ' 张 · ' + esc(lv.vision.model || '')) + '</div>'
+        : '';
       parts.push('<div class="ai-msg assistant is-live">' +
         '<div class="ai-role">AI 助手</div>' +
         '<div class="ai-bubble"><div class="ai-phase"><span class="spinner"></span>' +
           esc(lv.phase || '处理中…') + '</div>' +
           (lvTags.length ? '<div class="ai-live-tags">' + lvTags.map((t) => '<span class="pill">' + esc(t) + '</span>').join('') + '</div>' : '') +
-          lvLines + '</div>' +
+          lvPlan + lvVision + lvLines + '</div>' +
         (lv.trace && lv.trace.length ? aiTraceHtml(lv.trace, -1, true, true) : '') +
       '</div>');
     }
@@ -5316,12 +6158,16 @@
       });
     }
     qs.push({ label: '系统数据概览', q: '帮我概览一下当前系统的数据：数据库里有多少场比赛、多少支球队、覆盖哪些联赛，以及对阵表、球员榜和模型训练的状态。' });
+    qs.push({ label: '模型回测准不准', q: '请调用模型回测评估工具，告诉我模型在胜平负、大小球、双方进球上的命中率与对数损失，以及这个模型适合怎么参考。' });
+    qs.push({ label: '模型统计上显著吗', q: '请调用模型统计评测工具，告诉我模型的 95% 置信区间、Diebold-Mariano 检验的 p 值是否显著、ECE 校准误差与月度稳定性，并评估模型漂移是否健康。' });
     qs.push({ label: '英超积分榜', q: '请列出英超联赛积分榜前 10 名，并简单点评前四的格局。' });
     qs.push({ label: '英超射手榜', q: '请列出英超进球榜前 10 名，并指出谁最有可能争夺金靴。' });
     qs.push({ label: '未来对阵', q: '对阵表里接下来有哪些比赛？请按日期列出来，并挑一场你最感兴趣的分析一下。' });
     const h = (f && f.home) || '曼城';
     const a = (f && f.away) || '阿森纳';
     qs.push({ label: h + ' 与 ' + a + ' 对比', q: '请对比一下' + h + '和' + a + '两队的实力、近期状态与历史交锋，并分析他们交手的胜负概率。' });
+    qs.push({ label: '解释 AI 术语', q: '请解释一下 RAG、Agent、LangChain、提示词工程和多模态这些 AI 术语，并说明它们在本系统里是怎么实现的。' });
+    qs.push({ label: '提示词模板有哪些', q: '本系统的提示词模板工程有哪些模板？请按分类介绍并说明各自用途。' });
     box.innerHTML = qs.map((x) =>
       '<button class="ai-quick-chip" type="button" data-act="ai-quick" data-q="' + esc(x.q) + '">' +
         esc(x.label) + '</button>').join('');
@@ -5345,12 +6191,21 @@
     const lgReady = stack.langgraph && stack.langgraph.ready;
     const agReady = stack.autogen && stack.autogen.ready;
     const ragSt = stack.rag || {};
+    const lcSt = stack.langchain || {};
+    const ptSt = stack.prompts || {};
+    const glSt = stack.glossary || {};
+    const mmSt = stack.multimodal || {};
     const engTxt = '引擎 ' + aiEngineLabel(cfg.engine || 'auto') +
       (lgReady ? ' · LangGraph ' + (stack.langgraph.version || '') : ' · 无 LangGraph') +
       (agReady ? ' · AutoGen ' + (stack.autogen.version || '') : ' · 无 AutoGen');
     const ragTxt = cfg.rag_enabled === false ? ' · RAG 已关闭'
       : ' · RAG ' + (ragSt.docs ? ragSt.docs + ' 篇/' + ragSt.chunks + ' 块' : '未索引');
-    el.innerHTML = '<span>模型 ' + esc(cfg.model || '') + ' · ' + esc(engTxt) + esc(ragTxt) +
+    const extraTxt = ' · LangChain ' + (lcSt.ready ? (lcSt.version || '就绪') : '未安装') +
+      ' · 提示词模板 ' + (ptSt.templates || 0) +
+      ' · 术语库 ' + (glSt.total || 0) +
+      ' · 多模态 ' + (mmSt.ready ? '开' : '关') +
+      ' · 工具 ' + (stack.tools || 15);
+    el.innerHTML = '<span>模型 ' + esc(cfg.model || '') + ' · ' + esc(engTxt) + esc(ragTxt) + esc(extraTxt) +
       ' · 本地工具取数 · ' + esc(src) + esc(envTxt) +
       ' · Enter 发送 / Shift+Enter 换行</span>';
   }
@@ -5374,7 +6229,9 @@
     if (!confirm('清空全部对话记录？（只清浏览器本地历史）')) return;
     state.ai.messages = [];
     state.ai.traceOpen = Object.create(null);
+    state.ai.images = [];
     saveAiHistory();
+    paintAiImages();
     paintAiMessages(false);
   }
 
@@ -5386,7 +6243,7 @@
       return;
     }
     const v = inp.value.trim();
-    if (!v) return;
+    if (!v && !(state.ai.images && state.ai.images.length)) return;
     const ready = !!(state.ai.config && state.ai.config.configured);
     if (ready) { inp.value = ''; autoGrowAiInput(); }
     sendAiMessage(v);
@@ -5400,10 +6257,25 @@
       if (live) {
         live.engine = ev.engine || '';
         live.workflow = ev.workflow || null;
+        if (ev.plan) live.plan = ev.plan;
         live.phase = '编排工作流 · ' + aiEngineLabel(ev.engine) +
           '（' + ((ev.nodes || []).join(' → ')) + '）';
       }
       paintAiMessages(true);
+      return false;
+    }
+    if (ev.type === 'plan') {
+      if (live) {
+        live.plan = ev.plan || ev;
+        if (live.plan && live.plan.label) {
+          live.phase = '规划分析路径 · ' + live.plan.label;
+        }
+      }
+      paintAiMessages(true);
+      return false;
+    }
+    if (ev.type === 'quality') {
+      if (live) live.quality = ev.quality || null;
       return false;
     }
     if (ev.type === 'rag_start') {
@@ -5442,6 +6314,26 @@
         live.phase = ev.ok
           ? (ev.changed ? '审校完成 · 已修订回答' : '审校完成 · 草稿通过')
           : '审校未完成 · 使用草稿回答';
+      }
+      paintAiMessages(true);
+      return false;
+    }
+    if (ev.type === 'vision_start') {
+      if (live) {
+        live.phase = '多模态 · 视觉模型转述 ' + (ev.count || 0) + ' 张图片…';
+        live.vision = { running: true, done: false, count: ev.count || 0,
+          model: ev.model || '', items: [] };
+      }
+      paintAiMessages(true);
+      return false;
+    }
+    if (ev.type === 'vision_end') {
+      if (live) {
+        live.vision = { done: true, count: ev.count || 0, ok: ev.ok || 0,
+          failed: ev.failed || 0, model: ev.model || '', ms: ev.ms || 0,
+          error: ev.error || '', items: Array.isArray(ev.items) ? ev.items : [] };
+        live.phase = (ev.failed ? '图片转述完成（' + (ev.ok || 0) + '/' + (ev.count || 0) +
+          ' 张成功）' : '图片转述完成（' + (ev.count || 0) + ' 张）') + ' · 开始分析…';
       }
       paintAiMessages(true);
       return false;
@@ -5497,6 +6389,9 @@
         workflow: ev.workflow || (live && live.workflow) || null,
         rag: ev.rag || (live && live.rag && live.rag.done ? live.rag : null),
         review: ev.review || (live && live.review && live.review.done ? live.review : null),
+        plan: ev.plan || (live && live.plan) || null,
+        quality: ev.quality || (live && live.quality) || null,
+        multimodal: ev.multimodal || (live && live.vision && live.vision.done ? live.vision : null),
       });
       state.ai.live = null;
       paintAiMessages(true);
@@ -5517,7 +6412,9 @@
   }
 
   async function sendAiMessage(text) {
-    const q = String(text == null ? '' : text).trim();
+    const pendingImgs = (state.ai.images || []).slice();
+    let q = String(text == null ? '' : text).trim();
+    if (!q && pendingImgs.length) q = '请分析这些图片的内容，并结合当前对阵给出解读。';
     if (!q || state.ai.busy) return;
     const cfg = await ensureAiConfig();
     if (!cfg || !cfg.configured) {
@@ -5526,14 +6423,30 @@
       return;
     }
     if (state.ai.busy) return;
-    state.ai.messages.push({ role: 'user', content: q });
+    state.ai.messages.push({
+      role: 'user', content: q,
+      images: pendingImgs.map((x) => ({ dataUrl: x.dataUrl, name: x.name })),
+    });
+    state.ai.images = [];
+    paintAiImages();
     if (state.ai.messages.length > 30) state.ai.messages = state.ai.messages.slice(-30);
     saveAiHistory();
     state.ai.busy = true;
     state.ai.live = { phase: '连接模型…', trace: [], step: 0, maxSteps: 0,
-      engine: '', workflow: null, rag: null, review: null };
+      engine: '', workflow: null, rag: null, review: null, plan: null, quality: null, vision: null };
     const ac = new AbortController();
     state.ai.abort = ac;
+    // 流式响应空闲超时：90 秒内没有收到任何新内容就自动中止，避免界面永久卡在「处理中…」
+    let idleTimedOut = false;
+    let idleTimer = null;
+    const touchIdle = () => {
+      if (idleTimer) clearTimeout(idleTimer);
+      idleTimer = setTimeout(() => {
+        idleTimedOut = true;
+        try { ac.abort(); } catch (err) { /* 忽略 */ }
+      }, 90000);
+    };
+    touchIdle();
     setAiBusyUi(true);
     paintAiMessages(true);
 
@@ -5550,11 +6463,13 @@
       tab: state.tab || 'ai',
     };
     let concluded = false;
+    const chatBody = { messages: history, context: ctx };
+    if (pendingImgs.length) chatBody.images = pendingImgs.map((x) => x.dataUrl);
     try {
       const res = await fetch('/api/ai/chat', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ messages: history, context: ctx }),
+        body: JSON.stringify(chatBody),
         signal: ac.signal,
       });
       if (!res.ok) {
@@ -5576,6 +6491,7 @@
       };
       while (true) {
         const r = await reader.read();
+        touchIdle();
         if (r.done) break;
         buf += dec.decode(r.value, { stream: true });
         let idx;
@@ -5591,11 +6507,14 @@
       if (concluded) {
         /* 已收到结论，忽略收尾阶段的网络中断 */
       } else if (e && e.name === 'AbortError') {
+        const stopMsg = idleTimedOut
+          ? 'AI 响应超时（90 秒没有收到新内容），已自动中止，请重试'
+          : '已停止生成';
         state.ai.messages.push({
-          role: 'assistant', content: '', error: '已停止生成',
+          role: 'assistant', content: '', error: stopMsg,
           trace: state.ai.live ? state.ai.live.trace : [],
         });
-        toast('已停止生成');
+        toast(stopMsg, !!idleTimedOut);
       } else {
         const msg = (e && e.message) || String(e) || '请求失败';
         state.ai.messages.push({
@@ -5605,6 +6524,7 @@
         toast(msg, true);
       }
     } finally {
+      clearTimeout(idleTimer);
       state.ai.busy = false;
       state.ai.live = null;
       state.ai.abort = null;
@@ -5626,8 +6546,464 @@
       '。请调用本地模型工具获取分析、球队档案与必要的赛前情报，给出胜平负倾向、最可能比分、总进球与双方进球判断、让球参考，并说明关键依据与风险点。');
   }
 
+  // ---------------------------------------------------------------- AI 能力栈（提示词模板 / 术语库 / LangChain / 多模态 / Agent / RAG）
+  // 后端：/api/ai/status（能力栈总览）+ /api/ai/prompts（模板列表）+ /api/ai/prompts/preview（变量渲染）
+  // + /api/ai/glossary（术语搜索 / 详情）+ /api/ai/langchain/rag（LCEL 检索增强问答）。
+  let asPromptTimer = null;
+  let asGlossaryTimer = null;
+
+  function aiStackShellHtml() {
+    return '<div class="grid">' +
+      '<section class="card span-12 as-card">' +
+        '<div class="card-head ai-head">' +
+          '<div class="card-title"><i></i>AI 能力栈 <span class="pill" id="asPill">读取中…</span></div>' +
+          '<div class="ai-head-act">' +
+            '<button class="rf-btn ghost" type="button" data-act="as-refresh">刷新</button>' +
+          '</div>' +
+        '</div>' +
+        '<div class="as-stack" id="asStack"></div>' +
+        '<div class="as-arch" id="asArch"></div>' +
+      '</section>' +
+      '<section class="card span-6 as-prompt-card">' +
+        '<div class="card-head"><div class="card-title"><i></i>提示词模板工程</div>' +
+          '<span class="card-note" id="asPromptCount"></span></div>' +
+        '<div class="as-toolbar">' +
+          '<input class="text-input" id="asPromptQ" spellcheck="false" autocomplete="off" placeholder="搜索模板名称、说明、内容…">' +
+        '</div>' +
+        '<div class="as-cats" id="asPromptCats"></div>' +
+        '<div class="as-prompt-list" id="asPromptList"></div>' +
+        '<div class="as-prompt-detail" id="asPromptDetail"></div>' +
+      '</section>' +
+      '<section class="card span-6 as-glossary-card">' +
+        '<div class="card-head"><div class="card-title"><i></i>AI 术语库 · 名词解释</div>' +
+          '<span class="card-note" id="asGlossaryCount"></span></div>' +
+        '<div class="as-toolbar">' +
+          '<input class="text-input" id="asGlossaryQ" spellcheck="false" autocomplete="off" placeholder="搜索术语，例如 RAG / Embedding / LCEL / Function Calling…">' +
+        '</div>' +
+        '<div class="as-cats" id="asGlossaryCats"></div>' +
+        '<div class="as-glossary-list" id="asGlossaryList"></div>' +
+        '<div class="as-glossary-detail" id="asGlossaryDetail"></div>' +
+      '</section>' +
+      '<section class="card span-12 as-rag-card">' +
+        '<div class="card-head"><div class="card-title"><i></i>LangChain LCEL 检索增强问答（RAG）</div>' +
+          '<span class="card-note" id="asRagNote"></span></div>' +
+        '<div class="as-toolbar">' +
+          '<input class="text-input" id="asRagQ" spellcheck="false" autocomplete="off" placeholder="例如：公平赔率怎么算？ / 这个系统的模型是怎么校准的？">' +
+          '<button class="btn" type="button" data-act="as-rag-run">运行 LCEL 链</button>' +
+        '</div>' +
+        '<div class="as-rag-out" id="asRagOut"></div>' +
+      '</section>' +
+    '</div>';
+  }
+
+  function renderAiStack() {
+    const host = $('#view-aistack');
+    if (!host) return;
+    if (!$('#asShell', host)) {
+      host.innerHTML = aiStackShellHtml();
+      const card = $('#view-aistack .as-card');
+      if (card) card.id = 'asShell';
+    }
+    paintAiStack();
+    if (!state.aiStack.loaded && !state.aiStack.loading) loadAiStack();
+  }
+
+  async function loadAiStack(force) {
+    const st = state.aiStack;
+    if (st.loading) return;
+    st.loading = true;
+    try {
+      const [stack, prompts, glossary] = await Promise.all([
+        api('/api/ai/status'),
+        api('/api/ai/prompts'),
+        api('/api/ai/glossary'),
+      ]);
+      st.stack = stack;
+      st.prompts.items = prompts.items || [];
+      st.prompts.categories = prompts.categories || [];
+      st.prompts.stats = prompts.stats || null;
+      st.glossary.items = glossary.items || [];
+      st.glossary.categories = glossary.categories || [];
+      st.glossary.stats = glossary.stats || null;
+      st.loaded = true;
+      if (!st.prompts.activeId && st.prompts.items.length) {
+        selectPrompt(st.prompts.items[0].id);
+      }
+      if (!st.glossary.activeTerm && st.glossary.items.length) {
+        loadGlossaryDetail(st.glossary.items[0].id);
+      }
+      if (force) toast('AI 能力栈已刷新');
+    } catch (e) {
+      toast('读取 AI 能力栈失败：' + e.message, true);
+    } finally {
+      st.loading = false;
+      paintAiStack();
+    }
+  }
+
+  function promptItemById(id) {
+    return (state.aiStack.prompts.items || []).find((x) => x.id === id) || null;
+  }
+
+  function selectPrompt(id) {
+    const st = state.aiStack;
+    st.prompts.activeId = id || '';
+    const item = promptItemById(id);
+    st.promptVars = {};
+    if (item) {
+      (item.variables || []).forEach((k) => {
+        st.promptVars[k] = (item.sample && item.sample[k] != null) ? String(item.sample[k]) : '';
+      });
+    }
+    st.promptRendered = null;
+    paintAiPrompts();
+  }
+
+  async function loadPrompts() {
+    const p = state.aiStack.prompts;
+    try {
+      const qs = '?q=' + encodeURIComponent(p.q || '') + '&category=' + encodeURIComponent(p.category || '');
+      const res = await api('/api/ai/prompts' + qs);
+      p.items = res.items || [];
+      p.categories = res.categories || p.categories;
+      p.stats = res.stats || p.stats;
+      if (!p.items.some((x) => x.id === p.activeId)) {
+        selectPrompt(p.items.length ? p.items[0].id : '');
+      }
+    } catch (e) {
+      toast('读取提示词模板失败：' + e.message, true);
+    }
+    paintAiPrompts();
+  }
+
+  async function renderPromptPreview() {
+    const st = state.aiStack;
+    const item = promptItemById(st.prompts.activeId);
+    if (!item) return;
+    const variables = {};
+    Object.keys(st.promptVars).forEach((k) => {
+      const inp = document.querySelector('#asPromptDetail [data-var="' + k + '"]');
+      variables[k] = inp ? inp.value : (st.promptVars[k] || '');
+      st.promptVars[k] = variables[k];
+    });
+    try {
+      const r = await api('/api/ai/prompts/preview', { id: item.id, variables });
+      st.promptRendered = r;
+      paintAiPrompts();
+    } catch (e) {
+      toast('渲染预览失败：' + e.message, true);
+    }
+  }
+
+  async function loadGlossary() {
+    const g = state.aiStack.glossary;
+    try {
+      const qs = '?q=' + encodeURIComponent(g.q || '') + '&category=' + encodeURIComponent(g.category || '');
+      const res = await api('/api/ai/glossary' + qs);
+      g.items = res.items || [];
+      g.categories = res.categories || g.categories;
+      g.stats = res.stats || g.stats;
+      if (!g.items.some((x) => x.id === g.activeTerm)) {
+        g.activeTerm = g.items.length ? g.items[0].id : '';
+        state.aiStack.glossaryDetail = null;
+        if (g.activeTerm) loadGlossaryDetail(g.activeTerm);
+      }
+    } catch (e) {
+      toast('读取 AI 术语库失败：' + e.message, true);
+    }
+    paintAiGlossary();
+  }
+
+  async function loadGlossaryDetail(key) {
+    const g = state.aiStack.glossary;
+    if (!key) return;
+    g.activeTerm = key;
+    try {
+      const res = await api('/api/ai/glossary?term=' + encodeURIComponent(key) + '&limit=1');
+      if (state.aiStack.glossary.activeTerm === key) {
+        state.aiStack.glossaryDetail = res.detail || null;
+      }
+    } catch (e) {
+      state.aiStack.glossaryDetail = null;
+      toast('读取术语解释失败：' + e.message, true);
+    }
+    paintAiGlossary();
+  }
+
+  async function runLangchainRag() {
+    const st = state.aiStack;
+    const inp = $('#asRagQ');
+    const q = String((inp && inp.value) || st.ragQ || '').trim();
+    if (!q) { toast('先输入一个问题', true); return; }
+    if (st.ragBusy) return;
+    st.ragQ = q;
+    st.ragBusy = true;
+    st.ragResult = { loading: true, question: q };
+    paintAiRag();
+    try {
+      const r = await api('/api/ai/langchain/rag', { question: q }, { timeout: 120000 });
+      st.ragResult = r || null;
+    } catch (e) {
+      st.ragResult = { error: e.message || '调用失败', question: q };
+    } finally {
+      st.ragBusy = false;
+      paintAiRag();
+    }
+  }
+
+  function asCardHtml(title, tag, tagCls, rows, desc) {
+    return '<div class="as-item">' +
+      '<div class="as-item-head"><b>' + esc(title) + '</b>' +
+        '<span class="pill ' + (tagCls || '') + '">' + esc(tag || '') + '</span></div>' +
+      '<div class="as-item-rows">' + rows.map((r) =>
+        '<div class="as-row"><span>' + esc(r[0]) + '</span><b>' + esc(String(r[1])) + '</b></div>').join('') + '</div>' +
+      (desc ? '<div class="as-item-desc">' + esc(desc) + '</div>' : '') +
+    '</div>';
+  }
+
+  function paintAiStack() {
+    const pill = $('#asPill');
+    const st = state.aiStack;
+    const stack = st.stack;
+    if (pill) {
+      if (!stack) {
+        pill.className = 'pill';
+        pill.textContent = st.loading ? '读取中…' : '未加载';
+      } else {
+        pill.className = 'pill green';
+        pill.textContent = '● ' + (stack.tools || 0) + ' 工具 · ' + (stack.intents || 0) +
+          ' 意图 · ' + ((stack.prompts && stack.prompts.templates) || 0) + ' 模板 · ' +
+          ((stack.glossary && stack.glossary.total) || 0) + ' 术语';
+      }
+    }
+    paintAiStackCards(stack);
+    paintAiPrompts();
+    paintAiGlossary();
+    paintAiRag();
+  }
+
+  function paintAiStackCards(stack) {
+    const el = $('#asStack');
+    if (!el) return;
+    if (!stack) {
+      el.innerHTML = '<div class="as-empty">读取能力栈状态…</div>';
+      return;
+    }
+    const lg = stack.langgraph || {};
+    const ag = stack.autogen || {};
+    const rag = stack.rag || {};
+    const lc = stack.langchain || {};
+    const mm = stack.multimodal || {};
+    const pt = stack.prompts || {};
+    const gl = stack.glossary || {};
+    const mmPillow = mm.pillow || {};
+    const cards = [
+      asCardHtml('提示词工程 Prompt Templates', pt.promptVersion || '—', 'green', [
+        ['模板库版本', pt.libraryVersion || '—'],
+        ['模板数量', (pt.templates || 0) + ' 个 / ' + ((pt.categories || []).length) + ' 类'],
+        ['总字符 / 估算 tokens', (pt.chars || 0) + ' / ' + (pt.estimatedTokens || 0)],
+        ['变量占位符', '{{ }} 转义 · {name} 变量'],
+      ], '集中管理 Agent 系统提示词、分析计划、RAG 问答、AutoGen 审校、多模态转述、术语解释；支持变量渲染预览与 Token 估算。'),
+      asCardHtml('RAG 检索增强生成', rag.ready ? '就绪' : '异常', rag.ready ? 'green' : 'red', [
+        ['文档 / 切块', (rag.docs || 0) + ' 篇 / ' + (rag.chunks || 0) + ' 块'],
+        ['检索算法', rag.rerank || 'BM25F'],
+        ['索引状态', rag.stale ? '待重建' : '最新'],
+      ], '本地「知识库」Markdown 分节切块 + CJK bigram / BM25F 字段加权检索；编排 retrieve 节点经 LangChain Runnable 调用。'),
+      asCardHtml('Agent 编排', (stack.intents || 0) + ' 意图 · ' + (stack.tools || 0) + ' 工具', 'green', [
+        ['LangGraph', lg.ready ? ('就绪 ' + (lg.version || '')) : '未安装'],
+        ['AutoGen', ag.ready ? ('就绪 ' + (ag.version || '')) : '未安装'],
+        ['默认引擎', aiEngineLabel(stack.default_engine)],
+      ], stack.architecture || ''),
+      asCardHtml('LangChain', lc.ready ? '就绪 ' + (lc.version || '') : '未安装', lc.ready ? 'green' : 'gold', [
+        ['组件', (lc.components || []).join(' / ') || '—'],
+        ['LCEL 链', lc.chain || '—'],
+        ['BaseRetriever', 'FootballKBRetriever → knowledge_base.search'],
+      ], 'langchain-core 真实接入：ChatPromptTemplate / RunnableLambda / StrOutputParser 组成 LCEL 链，BaseRetriever 适配本地 BM25F 知识库；依赖缺失时自动降级。'),
+      asCardHtml('多模态 Multimodal', mm.ready ? '就绪' : '异常', mm.ready ? 'green' : 'red', [
+        ['视觉模型', 'OpenAI 兼容 image_url'],
+        ['图片限制', (mm.maxImages || 0) + ' 张 · ' + Math.round((mm.maxImageBytes || 0) / (1024 * 1024)) + 'MB · 边长 ' + (mm.maxSide || 0)],
+        ['格式', (mm.mime || []).map((x) => String(x).split('/').pop().toUpperCase()).join(' / ')],
+        ['Pillow 压缩', mmPillow.installed ? ('已安装 ' + (mmPillow.version || '')) : '未安装（不压缩）'],
+      ], '图片 Base64 魔数校验 → Pillow 按需压缩 → 视觉模型转述 → 自动注入对话上下文；支持 PNG / JPEG / WEBP / GIF。'),
+      asCardHtml('AI 名词解释 Glossary', (gl.total || 0) + ' 个术语', 'green', [
+        ['分类', (gl.categories || []).map((c) => c.label || c.id).join(' / ') || '—'],
+        ['Agent 工具', gl.tool || 'explain_ai_term'],
+        ['知识库语料', '08-AI名词解释与术语表.md'],
+      ], '本地结构化 AI 术语库：定义 / 原理解释 / 本系统应用 / 相关术语；提供搜索接口、Agent 工具与知识库检索语料。'),
+    ];
+    el.innerHTML = cards.join('');
+    const arch = $('#asArch');
+    if (arch) {
+      arch.innerHTML = '<span class="pill">架构</span><span class="as-arch-text">' +
+        esc(stack.architecture || '') + '</span>';
+    }
+  }
+
+  function paintAiPrompts() {
+    const p = state.aiStack.prompts;
+    const count = $('#asPromptCount');
+    if (count) {
+      count.textContent = (p.stats ? ('v' + (p.stats.version || '') + ' · ') : '') +
+        (p.items ? p.items.length : 0) + ' 个模板';
+    }
+    const cats = $('#asPromptCats');
+    if (cats) {
+      const all = [{ id: '', label: '全部', count: (p.stats && p.stats.total) || p.items.length }]
+        .concat(p.categories || []);
+      cats.innerHTML = all.map((c) =>
+        '<button class="as-cat' + ((p.category || '') === (c.id || '') ? ' is-active' : '') +
+        '" type="button" data-act="as-prompt-cat" data-cat="' + esc(c.id || '') + '">' +
+        esc(c.label || c.id || '全部') + ' <i>' + (c.count != null ? c.count : '') + '</i></button>').join('');
+    }
+    const list = $('#asPromptList');
+    if (list) {
+      if (!p.items.length) {
+        list.innerHTML = '<div class="as-empty">没有匹配的模板</div>';
+      } else {
+        list.innerHTML = p.items.map((t) =>
+          '<button class="as-prompt-item' + (t.id === p.activeId ? ' is-active' : '') +
+          '" type="button" data-act="as-prompt-open" data-id="' + esc(t.id) + '">' +
+            '<span class="as-prompt-item-head"><b>' + esc(t.name) + '</b>' +
+              '<code>' + esc(t.id) + '</code></span>' +
+            '<span class="as-prompt-item-meta">v' + esc(t.version || '') + ' · ' + esc(t.categoryLabel || t.category || '') +
+              ' · ' + esc(String(t.chars || 0)) + ' 字 · ~' + esc(String(t.estimatedTokens || 0)) + ' tokens' +
+              ((t.variables || []).length ? ' · 变量 ' + esc(t.variables.join(', ')) : '') + '</span>' +
+          '</button>').join('');
+      }
+    }
+    paintAiPromptDetail();
+  }
+
+  function paintAiPromptDetail() {
+    const el = $('#asPromptDetail');
+    if (!el) return;
+    const st = state.aiStack;
+    const item = promptItemById(st.prompts.activeId);
+    if (!item) {
+      el.innerHTML = '<div class="as-empty">选择上方模板查看说明与渲染预览</div>';
+      return;
+    }
+    const vars = item.variables || [];
+    const rendered = st.promptRendered && st.promptRendered.id === item.id ? st.promptRendered : null;
+    const varInputs = vars.length
+      ? '<div class="as-var-grid">' + vars.map((k) =>
+          '<label class="as-var"><span>' + esc(k) + '</span>' +
+          '<textarea class="text-input" rows="2" data-var="' + esc(k) + '" spellcheck="false">' +
+            esc(st.promptVars[k] != null ? st.promptVars[k] : '') + '</textarea></label>').join('') + '</div>'
+      : '<div class="as-empty">该模板没有变量占位符</div>';
+    const previewText = rendered ? rendered.content : (item.preview || item.content || '');
+    const meta = rendered
+      ? ('渲染结果 · ' + rendered.chars + ' 字 · 约 ' + rendered.estimatedTokens + ' tokens')
+      : ('示例预览（使用模板内置 sample）· ' + (item.chars || 0) + ' 字');
+    el.innerHTML = '<div class="as-detail-head"><b>' + esc(item.name) + '</b>' +
+        '<span class="pill">v' + esc(item.version || '') + '</span>' +
+        '<span class="pill">' + esc(item.categoryLabel || item.category || '') + '</span>' +
+        '<code>' + esc(item.id) + '</code></div>' +
+      '<div class="as-detail-desc">' + esc(item.description || '') + '</div>' +
+      '<div class="as-detail-tags">' + (item.tags || []).map((t) => '<span class="ai-ref-chip">' + esc(t) + '</span>').join('') + '</div>' +
+      '<div class="as-var-title">变量与渲染预览</div>' + varInputs +
+      '<div class="as-detail-act">' +
+        '<button class="rf-btn" type="button" data-act="as-prompt-render">渲染预览</button>' +
+        '<button class="rf-btn ghost" type="button" data-act="as-prompt-reset">恢复示例值</button>' +
+        '<span class="as-preview-meta" id="asPreviewMeta">' + esc(meta) + '</span>' +
+      '</div>' +
+      '<pre class="as-preview" id="asPreview">' + esc(previewText) + '</pre>' +
+      '<details class="as-raw"><summary>查看模板原文（' + (item.chars || 0) + ' 字）</summary><pre>' +
+        esc(item.content || '') + '</pre></details>';
+  }
+
+  function paintAiGlossary() {
+    const g = state.aiStack.glossary;
+    const count = $('#asGlossaryCount');
+    if (count) {
+      count.textContent = (g.stats ? ('共 ' + (g.stats.total || 0) + ' 个术语 · ') : '') +
+        g.items.length + ' 个匹配';
+    }
+    const cats = $('#asGlossaryCats');
+    if (cats) {
+      const all = [{ id: '', label: '全部', count: (g.stats && g.stats.total) || g.items.length }]
+        .concat(g.categories || []);
+      cats.innerHTML = all.map((c) =>
+        '<button class="as-cat' + ((g.category || '') === (c.id || '') ? ' is-active' : '') +
+        '" type="button" data-act="as-glossary-cat" data-cat="' + esc(c.id || '') + '">' +
+        esc(c.label || c.id || '全部') + ' <i>' + (c.count != null ? c.count : '') + '</i></button>').join('');
+    }
+    const list = $('#asGlossaryList');
+    if (list) {
+      if (!g.items.length) {
+        list.innerHTML = '<div class="as-empty">没有匹配的术语，试试 RAG / Agent / 多模态 / LangChain</div>';
+      } else {
+        list.innerHTML = g.items.map((t) =>
+          '<button class="as-term' + (t.id === g.activeTerm ? ' is-active' : '') +
+          '" type="button" data-act="as-glossary-open" data-term="' + esc(t.id) + '">' +
+            '<span class="as-term-head"><b>' + esc(t.term) + '</b><em>' + esc(t.en || '') + '</em></span>' +
+            '<span class="as-term-def">' + esc(t.definition || '') + '</span>' +
+            '<span class="as-term-meta">' + esc(t.categoryLabel || t.category || '') + '</span>' +
+          '</button>').join('');
+      }
+    }
+    const detail = $('#asGlossaryDetail');
+    if (detail) {
+      const d = state.aiStack.glossaryDetail;
+      if (!d || !d.found) {
+        detail.innerHTML = '<div class="as-empty">点击术语查看解释：定义、原理解析、在本系统中的应用与相关术语。</div>';
+      } else {
+        const rel = Array.isArray(d.related) ? d.related : [];
+        detail.innerHTML = '<div class="ai-md as-glossary-md">' + md(d.markdown || '') + '</div>' +
+          (rel.length
+            ? '<div class="as-glossary-related"><b>相关术语：</b>' + rel.map((r) =>
+                '<button class="as-rel-chip" type="button" data-act="as-glossary-open" data-term="' +
+                esc(r.id || r.term) + '">' + esc(r.term || '') + '</button>').join('') + '</div>'
+            : '');
+      }
+    }
+  }
+
+  function paintAiRag() {
+    const el = $('#asRagOut');
+    const note = $('#asRagNote');
+    const st = state.aiStack;
+    const stack = st.stack || {};
+    const lc = stack.langchain || {};
+    if (note) {
+      note.textContent = lc.ready
+        ? 'LCEL：ChatPromptTemplate | RunnableLambda | StrOutputParser · Retriever 基于 BM25F'
+        : 'langchain-core 未安装：自动回退标准库实现';
+    }
+    if (!el) return;
+    const r = st.ragResult;
+    if (!r) {
+      el.innerHTML = '<div class="as-empty">输入概念 / 口径问题，后端会先用 LangChain BaseRetriever 检索本地知识库，再通过 LCEL 链（ChatPromptTemplate | RunnableLambda | StrOutputParser）调用大模型回答。</div>';
+      return;
+    }
+    if (r.loading) {
+      el.innerHTML = '<div class="as-empty"><span class="spinner"></span> 正在运行 LCEL 链：检索知识库 → 组装提示词 → 调用模型…</div>';
+      return;
+    }
+    if (r.error && !r.answer && !r.engine) {
+      el.innerHTML = '<div class="error-box">' + esc(r.error) + '</div>';
+      return;
+    }
+    const hits = Array.isArray(r.hits) ? r.hits : [];
+    const tags = [];
+    if (r.version) tags.push('langchain-core ' + r.version);
+    if (r.ms != null) tags.push(r.ms + ' ms');
+    const hitsHtml = hits.length
+      ? '<div class="as-rag-hits"><b>Retriever 命中：</b>' + hits.map((h) =>
+          '<span class="ai-ref-chip" title="' + esc(h.snippet || '') + '">' +
+            esc((h.title || h.doc || '') + (h.heading && h.heading !== h.title ? ' / ' + h.heading : '')) +
+            (h.score != null ? ' · ' + Number(h.score).toFixed(2) : '') + '</span>').join('') + '</div>'
+      : '<div class="as-rag-hits">Retriever 无命中</div>';
+    el.innerHTML = '<div class="as-rag-meta"><span class="pill ' + (r.engine === 'langchain-lcel' ? 'green' : 'gold') + '">' +
+        esc(r.engine || '未知引擎') + '</span>' +
+      tags.map((t) => '<span class="pill">' + esc(t) + '</span>').join('') +
+      (r.error ? '<span class="pill red">' + esc(r.error) + '</span>' : '') + '</div>' +
+      hitsHtml +
+      '<div class="ai-md as-rag-answer">' + md(r.answer || '') + '</div>';
+  }
+
   // ---------------------------------------------------------------- 知识库（RAG 文档管理）
-  // 后端：knowledge_base.py（Markdown 分节切块 + CJK bigram/BM25 检索 + 索引持久化）。
+  // 后端：knowledge_base.py（Markdown 分节切块 + CJK bigram/BM25F 字段加权检索 + 短语/同义词 + 索引持久化）。
   // 前端：左侧检索/文档列表，右侧 Markdown 编辑器；保存/删除后自动重建索引。
   function kbShellHtml() {
     return '<div class="grid">' +
@@ -5730,6 +7106,10 @@
     const lg = stack.langgraph || {};
     const ag = stack.autogen || {};
     const rag = stack.rag || {};
+    const lc = stack.langchain || {};
+    const mm = stack.multimodal || {};
+    const pt = stack.prompts || {};
+    const gl = stack.glossary || {};
     const bits = [];
     bits.push('<span class="pill ' + (st.stale ? 'gold' : 'green') + '">RAG 索引 ' +
       esc(String(st.docs != null ? st.docs : (rag.docs || 0))) + ' 篇 / ' +
@@ -5740,6 +7120,13 @@
       (lg.ready ? esc(lg.version || '已就绪') : '未安装') + '</span>');
     bits.push('<span class="pill ' + (ag.ready ? 'green' : 'red') + '">AutoGen ' +
       (ag.ready ? esc(ag.version || '已就绪') : '未安装') + '</span>');
+    bits.push('<span class="pill ' + (lc.ready ? 'green' : 'red') + '">LangChain ' +
+      (lc.ready ? esc(lc.version || '已就绪') : '未安装') + '</span>');
+    bits.push('<span class="pill ' + (mm.ready ? 'green' : 'gold') + '">多模态 ' +
+      (mm.ready ? '图片理解' : '关闭') + '</span>');
+    bits.push('<span class="pill">提示词模板 ' + esc(String(pt.templates || 0)) + '</span>');
+    bits.push('<span class="pill">AI 术语 ' + esc(String(gl.total || 0)) + '</span>');
+    bits.push('<span class="pill">工具 ' + esc(String(stack.tools || 0)) + ' · 意图 ' + esc(String(stack.intents || 0)) + '</span>');
     if (stack.default_engine) {
       bits.push('<span class="pill">默认引擎 ' + esc(aiEngineLabel(stack.default_engine)) + '</span>');
     }
@@ -6272,6 +7659,7 @@
       const btn = e.target.closest('[data-act]');
       if (!btn) return;
       const act = btn.dataset.act;
+      if (act === 'boot-retry') { boot(); return; }
       if (act === 'fx-analyze') homeAnalyze(btn.dataset.h, btn.dataset.a, btn.dataset.lg || '');
       else if (act === 'fx-refetch') loadHomeFx();
       else if (act === 'fx-save') saveFxManual();
@@ -6281,6 +7669,8 @@
       else if (act === 'go-standings') switchTab('standings');
       else if (act === 'go-players') switchTab('players');
       else if (act === 'pl-refresh') refreshPlayers();
+      else if (act === 'pl-reload') reloadPlayers();
+      else if (act === 'st-refetch') { state.homeSt = null; loadHomeSt(); }
       else if (act === 'qp-copy') copyQuickPicks();
       else if (act === 'qp-goto') switchTab('analysis');
     });
@@ -6316,6 +7706,7 @@
       if (act === 'pl-league') { state.playersLeague = btn.dataset.lg; paintPlayers(); }
       else if (act === 'pl-stat') { state.playersStat = btn.dataset.stat; paintPlayers(); }
       else if (act === 'pl-refresh') refreshPlayers();
+      else if (act === 'pl-reload') reloadPlayers();
     });
 
     // ---- 联赛排名：切换联赛 / 刷新 ----
@@ -6493,6 +7884,7 @@
       else if (act === 'intel-map-save') saveIntelMap(btn);
       else if (act === 'exp-train') trainExperts();
       else if (act === 'ai-explain') aiExplain();
+      else if (act === 'reload-analysis') { state.pending = false; runAnalysis(); }
     });
     $('#view-analysis').addEventListener('keydown', (e) => {
       if (e.target.closest('.intel-map-row') && e.key === 'Enter') {
@@ -6574,6 +7966,8 @@
       else if (act === 'ai-save-config') saveAiConfigForm();
       else if (act === 'ai-test') testAiConfigForm();
       else if (act === 'ai-clear-key') clearAiKey();
+      else if (act === 'ai-pick-image') { const fi = $('#aiImgInput'); if (fi) fi.click(); }
+      else if (act === 'ai-img-remove') removeAiImage(btn.dataset.i);
       else if (act === 'ai-trace-toggle') {
         const idx = btn.dataset.i;
         state.ai.traceOpen[idx] = !state.ai.traceOpen[idx];
@@ -6581,6 +7975,11 @@
       }
     });
     $('#view-ai').addEventListener('change', (e) => {
+      if (e.target.id === 'aiImgInput') {
+        addAiImages(e.target.files);
+        e.target.value = '';
+        return;
+      }
       if (e.target.id === 'aiPreset') applyAiPreset(e.target.value);
     });
     $('#view-ai').addEventListener('keydown', (e) => {
@@ -6621,6 +8020,51 @@
         e.preventDefault();
         kbSearch();
       }
+    });
+
+    // ---- AI 能力栈：提示词模板 / 术语库 / LangChain LCEL ----
+    $('#view-aistack').addEventListener('click', (e) => {
+      const btn = e.target.closest('[data-act]');
+      if (!btn) return;
+      const act = btn.dataset.act;
+      if (act === 'as-refresh') { state.aiStack.loaded = false; loadAiStack(true); }
+      else if (act === 'as-prompt-cat') {
+        state.aiStack.prompts.category = btn.dataset.cat || '';
+        loadPrompts();
+      }
+      else if (act === 'as-prompt-open') selectPrompt(btn.dataset.id || '');
+      else if (act === 'as-prompt-render') renderPromptPreview();
+      else if (act === 'as-prompt-reset') selectPrompt(state.aiStack.prompts.activeId || '');
+      else if (act === 'as-glossary-cat') {
+        state.aiStack.glossary.category = btn.dataset.cat || '';
+        loadGlossary();
+      }
+      else if (act === 'as-glossary-open') loadGlossaryDetail(btn.dataset.term || '');
+      else if (act === 'as-rag-run') runLangchainRag();
+    });
+    $('#view-aistack').addEventListener('input', (e) => {
+      const st = state.aiStack;
+      if (e.target.id === 'asPromptQ') {
+        st.prompts.q = e.target.value;
+        if (asPromptTimer) clearTimeout(asPromptTimer);
+        asPromptTimer = setTimeout(loadPrompts, 260);
+        return;
+      }
+      if (e.target.id === 'asGlossaryQ') {
+        st.glossary.q = e.target.value;
+        if (asGlossaryTimer) clearTimeout(asGlossaryTimer);
+        asGlossaryTimer = setTimeout(loadGlossary, 260);
+        return;
+      }
+      if (e.target.id === 'asRagQ') { st.ragQ = e.target.value; return; }
+      const varEl = e.target.closest ? e.target.closest('[data-var]') : null;
+      if (varEl) st.promptVars[varEl.dataset.var] = varEl.value;
+    });
+    $('#view-aistack').addEventListener('keydown', (e) => {
+      if (e.key !== 'Enter' || e.isComposing) return;
+      if (e.target.id === 'asPromptQ') { e.preventDefault(); loadPrompts(); }
+      else if (e.target.id === 'asGlossaryQ') { e.preventDefault(); loadGlossary(); }
+      else if (e.target.id === 'asRagQ') { e.preventDefault(); runLangchainRag(); }
     });
 
     $('#tabs').addEventListener('click', (e) => {

@@ -48,6 +48,12 @@ import llm_agent
 import agent_tools
 import knowledge_base
 import agent_graph
+import autogen_agents
+import ai_glossary
+import langchain_bridge
+import multimodal
+import model_ops
+import prompt_templates
 
 WEB_DIR = os.path.join(BASE_DIR, "web")
 UPLOAD_DIR = os.path.join(BASE_DIR, "数据")
@@ -303,6 +309,7 @@ def delete_dataset(req):
 # 数据体检与备份维护
 # ---------------------------------------------------------------------
 HEALTH_SPARSE = 6                  # 单队场次低于这个数算「样本薄」
+_HEALTH_CACHE = {}
 
 
 def _backup_files():
@@ -321,15 +328,34 @@ def _backup_files():
 
 
 def data_health(req_file):
-    """数据体检：重复、冲突、未来日期、异常比分、疑似同队名、稀疏球队、备份。"""
+    """数据体检：重复、冲突、未来日期、异常比分、疑似同队名、稀疏球队、备份。
+
+    结果按（数据文件 mtime、当天日期、数据目录状态）缓存，重复刷新不再重扫全部比赛。
+    """
     if not req_file and not os.path.isfile(DB_FILE):
         raise ValueError("数据库还是空的，先录入比赛或导入比分 CSV")
-    ds = load_dataset(resolve_data(req_file) if req_file else DB_FILE)
+    full = resolve_data(req_file) if req_file else DB_FILE
+    mtime = os.path.getmtime(full)
+    today = _date.today()
+    try:
+        dir_sig = os.stat(UPLOAD_DIR).st_mtime_ns
+    except OSError:
+        dir_sig = 0
+    key = (full, mtime, today.isoformat(), dir_sig)
+    with _LOCK:
+        hit = _HEALTH_CACHE.get(key)
+    if hit is not None:
+        return hit
+    ds = load_dataset(full)
     ms = ds["matches"]
     info = ds["info"]
 
-    # 同一天同一对阵出现多次：比分一致算重复，不一致算冲突（疑似误录）
+    # 同一天同一对阵出现多次：比分一致算重复，不一致算冲突（疑似误录）；
+    # 其余体检项在同一次遍历里完成，不再对全部比赛扫六七遍
     seen, dup_n, conflicts = {}, 0, []
+    future, abnormal = [], []
+    ht_n = 0
+    games = {}
     for m in ms:
         k = (m["date"], m["home"], m["away"])
         prev = seen.get(k)
@@ -341,20 +367,19 @@ def data_health(req_file):
             conflicts.append({"date": m["date"].isoformat(), "home": m["home"],
                               "away": m["away"],
                               "a": "%d-%d" % prev, "b": "%d-%d" % (m["hg"], m["ag"])})
-
-    today = _date.today()
-    future = [{"date": m["date"].isoformat(), "home": m["home"], "away": m["away"],
-               "score": "%d-%d" % (m["hg"], m["ag"])}
-              for m in ms if m["date"] > today][:8]
-    abnormal = [{"date": m["date"].isoformat(), "home": m["home"], "away": m["away"],
-                 "score": "%d-%d" % (m["hg"], m["ag"])}
-                for m in ms if m["hg"] >= 10 or m["ag"] >= 10][:8]
-
-    ht_n = sum(1 for m in ms if m.get("ht"))
-    games = {}
-    for m in ms:
-        games[m["home"]] = games.get(m["home"], 0) + 1
-        games[m["away"]] = games.get(m["away"], 0) + 1
+        if m["date"] > today and len(future) < 8:
+            future.append({"date": m["date"].isoformat(), "home": m["home"],
+                           "away": m["away"],
+                           "score": "%d-%d" % (m["hg"], m["ag"])})
+        if (m["hg"] >= 10 or m["ag"] >= 10) and len(abnormal) < 8:
+            abnormal.append({"date": m["date"].isoformat(), "home": m["home"],
+                             "away": m["away"],
+                             "score": "%d-%d" % (m["hg"], m["ag"])})
+        if m.get("ht"):
+            ht_n += 1
+        h, a = m["home"], m["away"]
+        games[h] = games.get(h, 0) + 1
+        games[a] = games.get(a, 0) + 1
     sparse = sum(1 for g in games.values() if g < HEALTH_SPARSE)
     near = similar_team_pairs(games.keys(), games, limit=8)
 
@@ -368,7 +393,7 @@ def data_health(req_file):
                    if baks else None),
     }
 
-    return {
+    out = {
         "file": info["file"], "total": info["matches"], "teams": info["teams"],
         "from": info["from"], "to": info["to"],
         "ht": {"n": ht_n, "pct": (ht_n / len(ms)) if ms else 0.0},
@@ -378,6 +403,11 @@ def data_health(req_file):
         "nearNames": near,
         "backups": backups,
     }
+    with _LOCK:
+        if len(_HEALTH_CACHE) > 16:
+            _HEALTH_CACHE.clear()
+        _HEALTH_CACHE[key] = out
+    return out
 
 
 def archive_backups(keep=12):
@@ -456,20 +486,46 @@ for _lg, _names in {
         LEAGUE_GUESS[_n] = _lg
 
 
+_LEAGUE_CFG_CACHE = {}
+
+
+def _invalidate_league_cfg():
+    with _LOCK:
+        _LEAGUE_CFG_CACHE.pop("item", None)
+
+
 def load_league_cfg():
-    """读联赛配置；文件不存在或损坏时返回空配置（不影响建模）。"""
-    cfg = {"leagues": {}, "teams": {}}
+    """读联赛配置；文件不存在或损坏时返回空配置（不影响建模）。
+
+    按文件 mtime 缓存解析结果（分析/球队卡/积分榜每次都会读），返回副本，
+    避免调用方修改污染缓存。
+    """
     try:
-        with open(LEAGUE_FILE, "r", encoding="utf-8-sig") as f:
-            raw = json.load(f)
-        lg = raw.get("leagues") or {}
-        tm = raw.get("teams") or {}
-        cfg["leagues"] = {str(k).strip(): round(num(v, 0.8, 0.2, 2.0), 3)
-                          for k, v in lg.items() if str(k).strip()}
-        cfg["teams"] = {str(k).strip(): str(v).strip() for k, v in tm.items()
-                        if str(k).strip() and str(v).strip()}
-    except Exception:
-        pass
+        mtime = os.path.getmtime(LEAGUE_FILE)
+    except OSError:
+        mtime = None
+    if mtime is not None:
+        with _LOCK:
+            hit = _LEAGUE_CFG_CACHE.get("item")
+        if hit is not None and hit[0] == mtime:
+            return {"leagues": dict(hit[1]["leagues"]),
+                    "teams": dict(hit[1]["teams"])}
+    cfg = {"leagues": {}, "teams": {}}
+    if mtime is not None:
+        try:
+            with open(LEAGUE_FILE, "r", encoding="utf-8-sig") as f:
+                raw = json.load(f)
+            lg = raw.get("leagues") or {}
+            tm = raw.get("teams") or {}
+            cfg["leagues"] = {str(k).strip(): round(num(v, 0.8, 0.2, 2.0), 3)
+                              for k, v in lg.items() if str(k).strip()}
+            cfg["teams"] = {str(k).strip(): str(v).strip() for k, v in tm.items()
+                            if str(k).strip() and str(v).strip()}
+        except Exception:
+            pass
+        with _LOCK:
+            _LEAGUE_CFG_CACHE["item"] = (
+                mtime, {"leagues": dict(cfg["leagues"]), "teams": dict(cfg["teams"])})
     return cfg
 
 
@@ -507,6 +563,7 @@ def league_save(req):
     with open(LEAGUE_FILE, "w", encoding="utf-8") as f:
         json.dump({"leagues": clean_lg, "teams": clean_tm}, f,
                   ensure_ascii=False, indent=1)
+    _invalidate_league_cfg()
     return {"leagues": clean_lg, "teams": clean_tm}
 
 
@@ -666,22 +723,37 @@ _LEAGUE_CACHE = {}
 
 # 杯赛场次清单：与数据库分开维护（数据库无赛事列），积分榜用它排除杯赛
 CUP_FILE = os.path.join(UPLOAD_DIR, "杯赛清单.json")
+_CUP_KEYS_CACHE = {}
 
 
 def load_cup_keys():
-    """杯赛场次键集合 {(date, home, away, hg, ag)}；文件缺失或损坏时返回空集。"""
+    """杯赛场次键集合 {(date, home, away, hg, ag)}；文件缺失或损坏时返回空集。
+
+    按文件 mtime 缓存解析结果（积分榜/分析场景反复用到），返回不可变集合。
+    """
+    try:
+        mtime = os.path.getmtime(CUP_FILE)
+    except OSError:
+        return frozenset()
+    with _LOCK:
+        hit = _CUP_KEYS_CACHE.get("item")
+    if hit is not None and hit[0] == mtime:
+        return hit[1]
+    out = set()
     try:
         with open(CUP_FILE, "r", encoding="utf-8-sig") as f:
             raw = json.load(f)
-        out = set()
         for row in raw.get("matches") or []:
             try:
                 out.add((str(row[0]), str(row[1]), str(row[2]), int(row[3]), int(row[4])))
             except (IndexError, TypeError, ValueError):
                 continue
-        return out
     except (OSError, ValueError):
-        return set()
+        pass
+    frozen = frozenset(out)
+    with _LOCK:
+        _CUP_KEYS_CACHE["item"] = (mtime, frozen)
+    return frozen
 
 
 def build_standings(matches, teams_map, cup_keys=None):
@@ -847,12 +919,11 @@ def schedule_load(matches, team, ref_date, teams_map):
 
     跨赛 = 两队不属同一联赛的对阵（欧冠/欧联/杯赛/友谊等），是「多线作战」
     在现有数据里唯一可识别的信号；仅展示，不进模型。
+    matches 可为数据集 dict（走球队索引）或比赛列表。
     """
     n30 = n14 = cross = 0
     last = None
-    for m in reversed(matches):
-        if m["home"] != team and m["away"] != team:
-            continue
+    for m in reversed(sorted(_team_rows(matches, team), key=lambda m: m["date"])):
         gap = (ref_date - m["date"]).days
         if gap < 0:
             continue
@@ -1145,22 +1216,42 @@ def append_matches(entries):
     return {"added": added, "dup": dup, "dataset": info}
 
 
-MODEL_VERSION = 4          # 拟合逻辑改动时 +1，旧缓存自然失效重训
+MODEL_VERSION = 6          # 拟合逻辑改动时 +1，旧缓存自然失效重训
+_MODEL_INFLIGHT = {}       # 同一参数的并发拟合只跑一次，其余请求等待复用结果
 
 
 def get_model(ds, half_life, ridge):
     key = (MODEL_VERSION, ds["path"], ds["mtime"], round(half_life, 3), round(ridge, 5))
-    with _LOCK:
-        hit = _MODEL_CACHE.get(key)
-        if hit is not None:
-            return hit, True
-
-    model = fm.fit_model(ds["matches"], half_life, ridge)
-    with _LOCK:
-        if len(_MODEL_CACHE) > 32:
-            _MODEL_CACHE.clear()
-        _MODEL_CACHE[key] = model
-    return model, False
+    while True:
+        with _LOCK:
+            hit = _MODEL_CACHE.get(key)
+            if hit is not None:
+                return hit, True
+            slot = _MODEL_INFLIGHT.get(key)
+            if slot is None:
+                slot = {"ev": threading.Event(), "model": None}
+                _MODEL_INFLIGHT[key] = slot
+                owner = True
+            else:
+                owner = False
+        if not owner:
+            slot["ev"].wait()
+            if slot["model"] is not None:
+                return slot["model"], True
+            continue             # 拥有者拟合失败，重新竞争
+        model = None
+        try:
+            model = fm.fit_model(ds["matches"], half_life, ridge)
+        finally:
+            with _LOCK:
+                slot["model"] = model
+                _MODEL_INFLIGHT.pop(key, None)
+                if model is not None:
+                    if len(_MODEL_CACHE) > 32:
+                        _MODEL_CACHE.clear()
+                    _MODEL_CACHE[key] = model
+            slot["ev"].set()
+        return model, False
 
 
 # ---------------------------------------------------------------------
@@ -1239,14 +1330,113 @@ def manual_dataset(req):
 # ---------------------------------------------------------------------
 # 分析
 # ---------------------------------------------------------------------
+_RANK_BASE_CACHE = {}
+_H1_CACHE = {}
+
+
+def dataset_h1(ds):
+    """上半场进球占比（只与比赛数据有关，按数据集缓存；手动录入模式也复用）。"""
+    h1 = ds.get("h1")
+    if h1 is not None:
+        return h1
+    key = ds["path"]
+    with _LOCK:
+        hit = _H1_CACHE.get(key)
+    if hit is None:
+        hit = fm.estimate_h1_share(ds["matches"])
+        with _LOCK:
+            if len(_H1_CACHE) > 64:
+                _H1_CACHE.clear()
+            _H1_CACHE[key] = hit
+    return hit
+
+
+def team_match_index(ds):
+    """按球队索引比赛（保持原数据集的时间顺序），供近期战绩/状态/赛程/交锋复用。"""
+    idx = ds.get("_team_idx")
+    if idx is not None:
+        return idx
+    idx = {}
+    for m in ds["matches"]:
+        idx.setdefault(m["home"], []).append(m)
+        idx.setdefault(m["away"], []).append(m)
+    ds["_team_idx"] = idx
+    return idx
+
+
+def _team_rows(source, team):
+    """取某队参与的比赛；source 为数据集 dict 时走索引，为列表时过滤。"""
+    if isinstance(source, dict):
+        return team_match_index(source).get(team) or []
+    return [m for m in source if m["home"] == team or m["away"] == team]
+
+
+def _rank_base(ds, model):
+    """实力榜基础口径（静态联赛强度 + 赛程含金量），按数据集/模型/配置缓存。
+
+    分析页实力榜、球队卡、球队对比三处共用同一份结果；返回的 dict 只读。
+    """
+    try:
+        cfg_sig = os.path.getmtime(LEAGUE_FILE)
+    except OSError:
+        cfg_sig = 0
+    key = (ds["path"], ds["mtime"], round(model.get("loglik", 0.0), 6),
+           model.get("half_life_days"), model.get("ridge"), model.get("ref_date"),
+           len(model["attack"]), cfg_sig)
+    with _LOCK:
+        hit = _RANK_BASE_CACHE.get(key)
+    if hit is not None:
+        return hit
+    cfg = load_league_cfg()
+    lg_map = dict(cfg["teams"])
+    lg_str = dict(cfg["leagues"])
+    for t in model["attack"]:
+        if t not in lg_map and LEAGUE_GUESS.get(t):
+            lg_map[t] = LEAGUE_GUESS[t]
+    for lg in set(lg_map.values()):
+        lg_str.setdefault(lg, DEFAULT_LEAGUE_STRENGTH.get(lg, 0.8))
+    cred = rank_credibility(ds["matches"], lg_map, lg_str)
+    rows = []
+    by_team = {}
+    for t in model["attack"]:
+        att = math.exp(model["attack"][t])
+        dfn = math.exp(model["defense"][t])
+        overall = att / dfn if dfn > 0 else 0.0
+        c = cred.get(t) or {"sos": OPP_BASE, "trust": 0.0}
+        row = {"team": t, "games": model["games"].get(t, 0),
+               "attack": att, "defense": dfn, "overall": overall,
+               "sos": c["sos"], "trust": c["trust"],
+               "refOverall": overall * c["sos"] * c["trust"]}
+        rows.append(row)
+        by_team[t] = row
+    order = sorted(rows, key=lambda r: -r["refOverall"])
+    rank_overall = {r["team"]: i for i, r in enumerate(order, 1)}
+    rank_attack = {}
+    rank_defense = {}
+    for r in rows:
+        a0 = r["attack"]
+        d0 = r["defense"]
+        rank_attack[r["team"]] = 1 + sum(1 for x in rows if x["attack"] > a0 + 1e-12)
+        rank_defense[r["team"]] = 1 + sum(1 for x in rows if x["defense"] < d0 - 1e-12)
+    out = {"rows": rows, "by_team": by_team, "order": order,
+           "rank_overall": rank_overall, "rank_attack": rank_attack,
+           "rank_defense": rank_defense, "league_of": lg_map,
+           "league_str": lg_str}
+    with _LOCK:
+        if len(_RANK_BASE_CACHE) > 32:
+            _RANK_BASE_CACHE.clear()
+        _RANK_BASE_CACHE[key] = out
+    return out
+
+
 def recent_form(matches, team, n=5):
     """球队最近 n 场战绩（最近的在前），供分析页「近期状态」卡展示。
 
     只做展示与一键修正用：模型本身靠 120 天时间衰减吸收状态信息，
     样本外评估显示显式状态项没有增益（见 README）。
+    matches 可为数据集 dict（走球队索引，避免每次全量扫描）或比赛列表。
     """
-    rows = [m for m in matches if m["home"] == team or m["away"] == team]
-    rows.sort(key=lambda m: m["date"])
+    rows = sorted(_team_rows(matches, team), key=lambda m: m["date"])
     rows = rows[-n:]
     games = []
     w = d = 0
@@ -1286,7 +1476,7 @@ def form_shift(matches, team, n=5, min_prev=5, z_thr=2.0, d_thr=0.5):
     样本不足（< n + min_prev 场）返回 None。
     """
     rows = []
-    for m in matches:
+    for m in sorted(_team_rows(matches, team), key=lambda m: m["date"]):
         if m["home"] == team:
             rows.append((m["date"], m["hg"], m["ag"]))
         elif m["away"] == team:
@@ -1322,16 +1512,29 @@ def form_shift(matches, team, n=5, min_prev=5, z_thr=2.0, d_thr=0.5):
     }
 
 
+_TUNE_CACHE = {}
+
+
 def tune_request(req):
-    """网页端自动调参：时间序列交叉验证挑半衰期和岭正则。"""
+    """网页端自动调参：时间序列交叉验证挑半衰期和岭正则（同一数据集结果缓存复用）。"""
     ds = (manual_dataset(req) if req.get("dataFile") == MANUAL_KEY
           else load_dataset(resolve_data(req.get("dataFile"))))
     if len(ds["matches"]) < 60:
         raise ValueError("只有 %d 场，至少 60 场才能自动调参（建议 100 场以上）" % len(ds["matches"]))
+    key = (ds["path"], ds["mtime"], MODEL_VERSION)
+    with _LOCK:
+        hit = _TUNE_CACHE.get(key)
+    if hit is not None:
+        return dict(hit)
     t = fm.tune_hyperparams(ds["matches"])
-    return {"halfLife": t["half_life"], "ridge": t["ridge"],
-            "logloss": t["logloss"], "baseLogloss": t["base_logloss"],
-            "matches": t["matches"]}
+    out = {"halfLife": t["half_life"], "ridge": t["ridge"],
+           "logloss": t["logloss"], "baseLogloss": t["base_logloss"],
+           "matches": t["matches"]}
+    with _LOCK:
+        if len(_TUNE_CACHE) > 16:
+            _TUNE_CACHE.clear()
+        _TUNE_CACHE[key] = dict(out)
+    return out
 
 
 def analyze(req):
@@ -1385,15 +1588,17 @@ def analyze(req):
     # 口径用「最近一个赛季」：葡超两个赛季混在一个库里，全量累计会把上季已降级的队
     # 混进当前积分榜（降级区判断依赖它）；积分榜页 /api/standings 仍用全量累计口径
     standings = {"home": None, "away": None}
+    ck = load_cup_keys()
+    season_cache = {}
+    tmap = linfo.get("teams") or {}
     try:
-        season_cache = {}
         for side, lg, team in (("home", home_league, home),
                                ("away", away_league, away)):
             if not lg or not team:
                 continue
             if lg not in season_cache:
                 season_cache[lg] = current_season_rows(
-                    ds["matches"], linfo.get("teams") or {}, load_cup_keys(), lg)
+                    ds["matches"], tmap, ck, lg)
             rows = season_cache[lg]
             row = next((r for r in rows if r["team"] == team), None)
             if row:
@@ -1409,9 +1614,8 @@ def analyze(req):
     schedule = {}
     try:
         ref = fm._parse_date(model["ref_date"])
-        tmap = linfo.get("teams") or {}
-        schedule = {"home": schedule_load(ds["matches"], home, ref, tmap),
-                    "away": schedule_load(ds["matches"], away, ref, tmap)}
+        schedule = {"home": schedule_load(ds, home, ref, tmap),
+                    "away": schedule_load(ds, away, ref, tmap)}
     except Exception:
         pass
     # 比分矩阵自适应加宽：进球期望大时固定 10 球截断会丢失尾部概率
@@ -1489,7 +1693,7 @@ def analyze(req):
     p_btts = sum(P[i][j] for i in range(1, n) for j in range(1, n))
 
     # ---- 半场胜平负：上半场占比优先用数据里带半场比分的比赛估计 ----
-    h1_share, h1_n = ds.get("h1") or fm.estimate_h1_share(ds["matches"])
+    h1_share, h1_n = dataset_h1(ds)
     lh1, la1 = lh * h1_share, la * h1_share
     P1 = fm.score_matrix(lh1, la1, model["rho"], mg)
     p1_h = p1_d = 0.0
@@ -1564,12 +1768,13 @@ def analyze(req):
     base_goals = [r["p"] for r in goal_rows]
     base_btts = [1.0 - p_btts, p_btts]
     try:
-        rf_h = recent_form(ds["matches"], home)
-        rf_a = recent_form(ds["matches"], away)
-        f_h = (rf_h["points"] / (rf_h["n"] * 3)) if rf_h.get("n") else 0.5
-        f_a = (rf_a["points"] / (rf_a["n"] * 3)) if rf_a.get("n") else 0.5
+        rf_home = recent_form(ds, home)
+        rf_away = recent_form(ds, away)
+        f_h = (rf_home["points"] / (rf_home["n"] * 3)) if rf_home.get("n") else 0.5
+        f_a = (rf_away["points"] / (rf_away["n"] * 3)) if rf_away.get("n") else 0.5
         formd = f_h - f_a
     except Exception:
+        rf_home = rf_away = None
         formd = 0.0
     try:
         ai_data = ai_layer.load_ai()
@@ -1696,47 +1901,32 @@ def analyze(req):
     lteams = linfo.get("teams") or {}
     lstr = linfo.get("strength") or {}
     # 实力榜的含金量按静态联赛强度口径（与球队卡/对比页完全一致）：
-    # 实力榜是全局榜单，不随分析对阵的动态校准/自动归位开关而变
-    lg_cfg = load_league_cfg()
-    cred_teams = dict(lg_cfg["teams"])
-    for t in model["attack"]:
-        if t not in cred_teams and LEAGUE_GUESS.get(t):
-            cred_teams[t] = LEAGUE_GUESS[t]
-    cred_strength = dict(lg_cfg["leagues"])
-    for lg in set(cred_teams.values()):
-        cred_strength.setdefault(lg, DEFAULT_LEAGUE_STRENGTH.get(lg, 0.8))
-    cred = rank_credibility(ds["matches"], cred_teams, cred_strength)
+    # 基础行与名次按数据集/模型缓存，分析页只做展示层字段拼装
+    base_rank = _rank_base(ds, model)
     rank = []
-    for t in model["attack"]:
-        att = math.exp(model["attack"][t])
-        dfn = math.exp(model["defense"][t])
-        overall = att / dfn if dfn > 0 else 0.0
+    for i, br in enumerate(base_rank["order"], 1):
+        t = br["team"]
         lg = lteams.get(t)
         strength = lstr.get(lg) if lg else None
-        c = cred.get(t) or {"sos": OPP_BASE, "trust": 0.0}
-        ref = overall * c["sos"] * c["trust"]
-        rank.append({"team": t, "games": model["games"].get(t, 0),
-                     "league": lg,
-                     "strength": round(strength, 3) if strength else None,
-                     "attack": att, "defense": dfn,
-                     "overall": overall,
-                     # 跨联赛对比口径：综合 × 联赛强度（未分配联赛为空）
-                     "crossOverall": round(overall * strength, 3) if strength else None,
-                     # 含金量折算：赛程含金量 sos、样本可信度 trust、参考综合
-                     "sos": round(c["sos"], 3),
-                     "trust": round(c["trust"], 3),
-                     "refOverall": round(ref, 3),
-                     # 主场倍数：进攻越大越好，失球越小越好；客场取倒数
-                     "splitAttack": round(math.exp(ah.get(t, 0.0)), 3) if t in ah else None,
-                     "splitDefense": round(math.exp(dh.get(t, 0.0)), 3) if t in dh else None,
-                     # 排序用精确值：展示值四舍五入，排序/名次必须按精确值算，
-                     # 否则会与球队卡（精确值计数）差 1 位
-                     "_ref": ref})
-    # 默认按「参考综合」排序：低含金量对局与小样本的队不会靠前
-    rank.sort(key=lambda r: -r["_ref"])
-    for i, r in enumerate(rank, 1):
-        r["rankNo"] = i            # 权威名次：前端行号/球队卡/对比页统一用它
-        del r["_ref"]
+        overall = br["overall"]
+        rank.append({
+            "team": t, "games": br["games"],
+            "league": lg,
+            "strength": round(strength, 3) if strength else None,
+            "attack": br["attack"], "defense": br["defense"],
+            "overall": overall,
+            # 跨联赛对比口径：综合 × 联赛强度（未分配联赛为空）
+            "crossOverall": round(overall * strength, 3) if strength else None,
+            # 含金量折算：赛程含金量 sos、样本可信度 trust、参考综合
+            "sos": round(br["sos"], 3),
+            "trust": round(br["trust"], 3),
+            "refOverall": round(br["refOverall"], 3),
+            # 主场倍数：进攻越大越好，失球越小越好；客场取倒数
+            "splitAttack": round(math.exp(ah.get(t, 0.0)), 3) if t in ah else None,
+            "splitDefense": round(math.exp(dh.get(t, 0.0)), 3) if t in dh else None,
+            # 权威名次：前端行号/球队卡/对比页统一用它
+            "rankNo": i,
+        })
 
     # ---- 综合判定 ----
     lean_key, lean_p = max((("home", p_h), ("draw", p_d), ("away", p_a)), key=lambda x: x[1])
@@ -1755,9 +1945,9 @@ def analyze(req):
     # ---- 相似队名提醒：只提示，绝不自动改数据 ----
     name_hints = name_hints_for(model)
 
-    # ---- 两队历史交锋（按当前主客视角统计）----
-    pairs = [m for m in ds["matches"]
-             if {m["home"], m["away"]} == {home, away}]
+    # ---- 两队历史交锋（按当前主客视角统计，走球队索引避免全量扫描）----
+    pairs = [m for m in team_match_index(ds).get(home, [])
+             if m["home"] == away or m["away"] == away]
     pairs.sort(key=lambda m: m["date"], reverse=True)
     home_w = draw_n = away_w = 0
     gf_sum = ga_sum = 0
@@ -1799,21 +1989,18 @@ def analyze(req):
                 scenario["isCupName"] = True
         scenario["crossLeague"] = bool((home_league or away_league)
                                        and home_league != away_league)
-        ck = load_cup_keys()
         if pairs:
             m0 = pairs[0]
             scenario["lastCup"] = (m0["date"].isoformat(), m0["home"], m0["away"],
                                    m0["hg"], m0["ag"]) in ck
         try:
-            tmap = linfo.get("teams") or {}
-            rel_cache = {}
             for side, lg, team in (("home", home_league, home),
                                    ("away", away_league, away)):
                 if not lg or not team:
                     continue
-                if lg not in rel_cache:
-                    rel_cache[lg] = current_season_rows(ds["matches"], tmap, ck, lg)
-                rel = relegation_info(rel_cache[lg], team)
+                if lg not in season_cache:
+                    season_cache[lg] = current_season_rows(ds["matches"], tmap, ck, lg)
+                rel = relegation_info(season_cache[lg], team)
                 if rel:
                     rel["league"] = lg
                     scenario["relegation"][side] = rel
@@ -1825,12 +2012,14 @@ def analyze(req):
     # ---- 推理可信度：样本量、两队场次、数据时效的综合评估 ----
     g_h = model["games"].get(home, 0)
     g_a = model["games"].get(away, 0)
+    tin = team_match_index(ds)
     last_seen = {}
-    for m in ds["matches"]:
-        if m["home"] == home or m["away"] == home:
-            last_seen["home"] = max(last_seen.get("home", m["date"]), m["date"])
-        if m["home"] == away or m["away"] == away:
-            last_seen["away"] = max(last_seen.get("away", m["date"]), m["date"])
+    hrows = tin.get(home) or []
+    arows = tin.get(away) or []
+    if hrows:
+        last_seen["home"] = max(m["date"] for m in hrows)
+    if arows:
+        last_seen["away"] = max(m["date"] for m in arows)
     ref_day = fm._parse_date(model["ref_date"]) if isinstance(model["ref_date"], str) else model["ref_date"]
     days_h = (ref_day - last_seen["home"]).days if last_seen.get("home") else None
     days_a = (ref_day - last_seen["away"]).days if last_seen.get("away") else None
@@ -1859,6 +2048,18 @@ def analyze(req):
         "lastDays": {"home": days_h, "away": days_a},
         "notes": notes,
     }
+
+    # ---- 预测不确定性区间：Laplace 对角 Fisher 信息 + 蒙特卡洛传播 ----
+    # 与最终 λ 完全同口径（含赛前修正与联赛强度比）；只反映参数估计误差，
+    # 失败时返回 None，不影响点预测与其它字段。
+    try:
+        uncertainty = fm.prediction_interval(
+            model, home, away, neutral,
+            home_att * away_def * home_adj,
+            away_att * home_def * away_adj,
+            league_ratio, samples=160, max_goals=mg)
+    except Exception:
+        uncertainty = None
 
     return {
         "meta": {
@@ -1906,10 +2107,10 @@ def analyze(req):
         },
         "teams": teams,
         "h2h": h2h,
-        "recentForm": {"home": recent_form(ds["matches"], home),
-                       "away": recent_form(ds["matches"], away)},
-        "formShift": {"home": form_shift(ds["matches"], home),
-                      "away": form_shift(ds["matches"], away)},
+        "recentForm": {"home": rf_home if rf_home is not None else recent_form(ds, home),
+                       "away": rf_away if rf_away is not None else recent_form(ds, away)},
+        "formShift": {"home": form_shift(ds, home),
+                      "away": form_shift(ds, away)},
         "standings": standings,
         "scenario": scenario,
         "schedule": schedule,
@@ -1931,6 +2132,7 @@ def analyze(req):
         "halfFull": half_full,
         "experts": exp_meta,
         "reliability": reliability,
+        "uncertainty": uncertainty,
         "matrix": matrix,
         "maxGoals": mg,
         "rank": rank,
@@ -2115,6 +2317,7 @@ def run_backtest(req):
             "hcapLine": hc_line, "hcapPick": hc_pick, "hcapActual": hc_actual,
             "lamH": lh, "lamA": la,
         })
+        time.sleep(0)              # 长循环让出 GIL，避免阻塞同进程其它接口请求
 
     n = len(records)
     if n == 0:
@@ -2179,6 +2382,405 @@ def run_backtest(req):
         "records": list(reversed(records)),
         "elapsedMs": round((time.time() - t0) * 1000, 1),
     }
+
+
+# ---------------------------------------------------------------------
+# 模型表现摘要（回测缓存 + 精简结果，供 /api/model/performance 与 Agent 工具使用）
+# ---------------------------------------------------------------------
+_PERF_CACHE = {}
+_PERF_LOCK = threading.RLock()
+_PERF_TTL = 600.0
+
+
+def model_performance(req):
+    """模型历史回测表现摘要（不带逐场 records）。
+
+    复用 run_backtest 的时间前向滚动回测，按（数据源路径 / mtime / halfLife / ridge /
+    maxTests / MODEL_VERSION）缓存 10 分钟，避免 Agent 重复查询时多次重训；
+    返回命中率、对数损失、概率校准分桶与叠加层状态，便于向用户解释模型可靠性。
+    """
+    req = req if isinstance(req, dict) else {}
+    data_file = str(req.get("dataFile") or "").strip()
+    if data_file == RATINGS_KEY:
+        raise ValueError("评分模式没有历史比赛，无法回测")
+    if not data_file:
+        data_file = rel_name(DB_FILE)
+    ds = (manual_dataset({"matches": req.get("matches")}) if data_file == MANUAL_KEY
+          else load_dataset(resolve_data(data_file)))
+    half_life = num(req.get("halfLife"), 120.0, 30, 3000)
+    ridge = num(req.get("ridge"), 0.16, 0.0, 1.0)
+    max_tests = int(num(req.get("maxTests"), 60, 20, 150))
+    key = (ds["path"], ds["mtime"], round(half_life, 3), round(ridge, 5),
+           max_tests, MODEL_VERSION)
+    now = time.time()
+    with _PERF_LOCK:
+        hit = _PERF_CACHE.get(key)
+        if hit and now - hit[0] < _PERF_TTL:
+            out = dict(hit[1])
+            out["cached"] = True
+            out["cacheAgeMs"] = int(round((now - hit[0]) * 1000))
+            return out
+    bt = run_backtest({"dataFile": data_file, "halfLife": half_life,
+                       "ridge": ridge, "maxTests": max_tests})
+    keys = ("n", "startDate", "endDate",
+            "acc1x2", "ll1x2", "brier1x2",
+            "accOU", "llOU", "brierOU",
+            "accScore1", "accScore3", "score11Base",
+            "accBtts", "accHcap", "llBase", "improvement",
+            "calibration", "experts", "elapsedMs")
+    out = {k: bt.get(k) for k in keys}
+    out.update({
+        "dataFile": ds["info"].get("file") or data_file,
+        "halfLife": half_life,
+        "ridge": ridge,
+        "maxTests": max_tests,
+        "modelVersion": MODEL_VERSION,
+        "recordsCount": len(bt.get("records") or []),
+        "cached": False,
+        "cacheAgeMs": 0,
+        "note": ("回测为时间前向滚动评估（每场只用该场之前的数据训练，不含未来信息）；"
+                 "acc1x2/accOU/accBtts 为最高概率选项与实际结果的命中率，"
+                 "ll1x2/llOU 为对数损失（越低越好），improvement 为相对固定基准 "
+                 "[0.45,0.25,0.30] 的对数损失改进幅度。"),
+    })
+    with _PERF_LOCK:
+        if len(_PERF_CACHE) > 8:
+            _PERF_CACHE.clear()
+        _PERF_CACHE[key] = (now, dict(out))
+    return out
+
+
+# ---------------------------------------------------------------------
+# 模型评测中心：统计显著性评测 / 模型卡 / 漂移监控 / 版本注册表
+# ---------------------------------------------------------------------
+_BENCH_CACHE = {}
+_BENCH_LOCK = threading.RLock()
+_BENCH_TTL = 600.0
+_DRIFT_CACHE = {}
+_DRIFT_LOCK = threading.RLock()
+_DRIFT_TTL = 600.0
+
+
+def _earliest_start(ms):
+    """最早可行回测起点：与 run_backtest 的 min_train 约束（每队约 8 场）对齐。
+
+    run_backtest 默认从最后 25% 数据起算，样本窗口偏短；评测中心自动取满足
+    最小训练样本的最早候选起点，以在无未来信息的前提下覆盖尽可能长的留出期。
+    """
+    try:
+        n = len(ms or [])
+        if n < 30:
+            return ""
+        n_teams = len({m["home"] for m in ms} | {m["away"] for m in ms})
+        min_train = min(n // 2, max(60, n_teams * 8))
+        if n > min_train:
+            return ms[min_train]["date"].isoformat()
+    except Exception:
+        pass
+    return ""
+
+
+def _model_eval_req(req, default_max=150, lo=20, hi=150):
+    """解析模型评测类请求的公共参数：数据集 / halfLife / ridge / maxTests / start。"""
+    req = req if isinstance(req, dict) else {}
+    data_file = str(req.get("dataFile") or "").strip()
+    if data_file == RATINGS_KEY:
+        raise ValueError("评分模式没有历史比赛，无法回测")
+    if not data_file:
+        data_file = rel_name(DB_FILE)
+    if data_file == MANUAL_KEY and not req.get("matches"):
+        raise ValueError("手动录入数据请用 POST 提交 matches 列表")
+    ds = (manual_dataset({"matches": req.get("matches")}) if data_file == MANUAL_KEY
+          else load_dataset(resolve_data(data_file)))
+    half_life = num(req.get("halfLife"), 120.0, 30, 3000)
+    ridge = num(req.get("ridge"), 0.16, 0.0, 1.0)
+    max_tests = int(num(req.get("maxTests"), default_max, lo, hi))
+    start = str(req.get("start") or "").strip()
+    if not start:
+        start = _earliest_start(ds["matches"])
+    return ds, data_file, half_life, ridge, max_tests, start
+
+
+def model_benchmark(req):
+    """统计显著性评测：95% Bootstrap 置信区间 + Diebold-Mariano + ECE/可靠度/月度稳定性。
+
+    在 run_backtest 的时间前向 records 上做统计评测，按（数据源 / halfLife / ridge /
+    maxTests / MODEL_VERSION）缓存 10 分钟；结果不带逐场明细，供前端评测中心与 Agent 使用。
+    """
+    t0 = time.time()
+    ds, data_file, half_life, ridge, max_tests, start = _model_eval_req(req)
+    key = (ds["path"], ds["mtime"], round(half_life, 3), round(ridge, 5),
+           max_tests, start, MODEL_VERSION)
+    now = time.time()
+    with _BENCH_LOCK:
+        hit = _BENCH_CACHE.get(key)
+        if hit and now - hit[0] < _BENCH_TTL:
+            out = dict(hit[1])
+            out["cached"] = True
+            out["cacheAgeMs"] = int(round((now - hit[0]) * 1000))
+            return out
+    bt_req = {"dataFile": data_file, "halfLife": half_life,
+              "ridge": ridge, "maxTests": max_tests}
+    if start:
+        bt_req["start"] = start
+    if data_file == MANUAL_KEY:
+        bt_req["matches"] = req.get("matches") if isinstance(req, dict) else None
+    bt = run_backtest(bt_req)
+    summary = model_ops.summarize(bt.get("records") or [], n_boot=240)
+    out = dict(summary)
+    out.update({
+        "dataFile": ds["info"].get("file") or data_file,
+        "halfLife": half_life,
+        "ridge": ridge,
+        "maxTests": max_tests,
+        "evalStart": start or None,
+        "modelVersion": MODEL_VERSION,
+        "experts": bt.get("experts"),
+        "elapsedMs": round((time.time() - t0) * 1000, 1),
+        "generatedAt": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "cached": False,
+        "cacheAgeMs": 0,
+        "note": ("统计评测基于时间前向滚动回测（每场只用该场之前的数据训练），"
+                 "默认自动取满足每队最小训练样本的最早可行起点以拉长留出期；"
+                 "ci95 为配对 Bootstrap 95% 置信区间，significance 为 Diebold-Mariano "
+                 "检验（对比固定基准 [0.45,0.25,0.30]，p<0.05 视为显著），"
+                 "ece/reliability 衡量概率校准，monthly/stability 衡量时间稳定性。"),
+    })
+    with _BENCH_LOCK:
+        if len(_BENCH_CACHE) > 6:
+            _BENCH_CACHE.clear()
+        _BENCH_CACHE[key] = (now, dict(out))
+    return out
+
+
+def model_card(req):
+    """模型卡（Model Card）：当前拟合模型的结构、超参、数据范围、参数不确定性与专家层状态。"""
+    req = req if isinstance(req, dict) else {}
+    data_file = str(req.get("dataFile") or "").strip()
+    if data_file == RATINGS_KEY:
+        raise ValueError("评分模式没有拟合模型")
+    if not data_file:
+        data_file = rel_name(DB_FILE)
+    ds = (manual_dataset(req) if data_file == MANUAL_KEY
+          else load_dataset(resolve_data(data_file)))
+    half_life = num(req.get("halfLife"), 120.0, 30, 3000)
+    ridge = num(req.get("ridge"), 0.16, 0.0, 1.0)
+    model, cached = get_model(ds, half_life, ridge)
+    info = ds["info"]
+    teams = sorted(model.get("attack") or {})
+    ps = model.get("param_se") or {}
+    se_att = ps.get("attack") or {}
+    se_def = ps.get("defense") or {}
+
+    def _avg_se(d):
+        vals = [float(v) for v in d.values()
+                if isinstance(v, (int, float)) and math.isfinite(float(v))]
+        return round(sum(vals) / len(vals), 5) if vals else None
+
+    att_sorted = sorted(((t, float(v)) for t, v in se_att.items()
+                         if isinstance(v, (int, float))),
+                        key=lambda kv: kv[1], reverse=True)[:5]
+    def_sorted = sorted(((t, float(v)) for t, v in se_def.items()
+                         if isinstance(v, (int, float))),
+                        key=lambda kv: kv[1], reverse=True)[:5]
+
+    # 若 10 分钟内跑过同参数的统计评测，直接附带摘要（不重复跑回测）
+    bench = None
+    now = time.time()
+    with _BENCH_LOCK:
+        for k, (ts, val) in _BENCH_CACHE.items():
+            if (k[0] == ds["path"] and k[1] == ds["mtime"]
+                    and k[2] == round(half_life, 3) and k[3] == round(ridge, 5)
+                    and now - ts < _BENCH_TTL):
+                bench = {
+                    "n": val.get("n"),
+                    "metrics": val.get("metrics"),
+                    "ci95": val.get("ci95"),
+                    "significance": val.get("significance"),
+                    "maxTests": val.get("maxTests"),
+                    "generatedAt": val.get("generatedAt"),
+                }
+                break
+
+    try:
+        exp = experts_status()
+        experts = {
+            "trained": bool(exp.get("trained")),
+            "trainedAt": exp.get("trainedAt"),
+            "markets": exp.get("markets") or {},
+            "aiTrained": bool((exp.get("ai") or {}).get("trained")),
+        }
+    except Exception:
+        experts = {"trained": False, "markets": {}, "aiTrained": False}
+
+    return {
+        "model": model.get("model"),
+        "modelVersion": MODEL_VERSION,
+        "dataFile": info.get("file"),
+        "dataName": info.get("name"),
+        "dataMatches": info.get("matches"),
+        "dataTeams": info.get("teams"),
+        "dataFrom": info.get("from"),
+        "dataTo": info.get("to"),
+        "structure": {
+            "nMatches": model.get("n_matches"),
+            "nTeams": len(teams),
+            "refDate": model.get("ref_date"),
+            "fittedAt": model.get("fitted_at"),
+            "loglik": model.get("loglik"),
+            "leagueAvg": model.get("league_avg_goals"),
+            "homeAdvMult": (round(math.exp(model.get("home_adv", 0.0)), 3)
+                            if model.get("home_adv") is not None else None),
+            "rho": model.get("rho"),
+            "drawBoost": model.get("draw_boost"),
+        },
+        "hyperparams": {
+            "halfLife": half_life, "ridge": ridge,
+            "homeAwaySplit": bool(model.get("home_away_split")),
+            "gamesPerTeam": model.get("games_per_team"),
+        },
+        "uncertainty": {
+            "method": "laplace-diagonal-fisher",
+            "paramSe": {
+                "mu": ps.get("mu"),
+                "home_adv": ps.get("home_adv"),
+                "avgAttack": _avg_se(se_att),
+                "avgDefense": _avg_se(se_def),
+            },
+            "mostUncertainAttack": [{"team": t, "se": round(v, 5)} for t, v in att_sorted],
+            "mostUncertainDefense": [{"team": t, "se": round(v, 5)} for t, v in def_sorted],
+            "note": ("参数标准误来自加权 MAP 的 Laplace 对角 Fisher 信息近似（越小越确定），"
+                     "预测区间由蒙特卡洛传播到概率与 λ。"),
+        },
+        "experts": experts,
+        "benchmark": bench,
+        "cached": cached,
+        "generatedAt": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "note": ("模型卡描述当前数据拟合的加权 Dixon-Coles 双泊松模型："
+                 "点预测之外给出统计评测（置信区间/显著性/校准）与参数不确定性，便于复现与对比。"),
+    }
+
+
+def model_drift(req):
+    """漂移监控：数据时效 / 分布偏移 + 性能漂移 + 校准偏差。
+
+    复用 model_benchmark（10 分钟缓存）的统计评测结果与当前拟合模型；
+    告警只提示复核，不会自动改动模型或数据。
+    """
+    t0 = time.time()
+    ds, data_file, half_life, ridge, max_tests, start = _model_eval_req(req)
+    key = (ds["path"], ds["mtime"], round(half_life, 3), round(ridge, 5),
+           max_tests, start, MODEL_VERSION)
+    now = time.time()
+    with _DRIFT_LOCK:
+        hit = _DRIFT_CACHE.get(key)
+        if hit and now - hit[0] < _DRIFT_TTL:
+            out = dict(hit[1])
+            out["cached"] = True
+            out["cacheAgeMs"] = int(round((now - hit[0]) * 1000))
+            return out
+    bench_req = {"dataFile": data_file, "halfLife": half_life,
+                 "ridge": ridge, "maxTests": max_tests}
+    if start:
+        bench_req["start"] = start
+    if data_file == MANUAL_KEY:
+        bench_req["matches"] = req.get("matches") if isinstance(req, dict) else None
+    bench = model_benchmark(bench_req)
+    model, _ = get_model(ds, half_life, ridge)
+    report = model_ops.drift_report(ds["matches"], summary=bench, model=model)
+    report.update({
+        "dataFile": ds["info"].get("file") or data_file,
+        "halfLife": half_life,
+        "ridge": ridge,
+        "maxTests": max_tests,
+        "modelVersion": MODEL_VERSION,
+        "elapsedMs": round((time.time() - t0) * 1000, 1),
+        "cached": False,
+        "cacheAgeMs": 0,
+    })
+    with _DRIFT_LOCK:
+        if len(_DRIFT_CACHE) > 6:
+            _DRIFT_CACHE.clear()
+        _DRIFT_CACHE[key] = (now, dict(report))
+    return report
+
+
+def _registry_storage():
+    return os.environ.get("FOOTDAD_MODEL_REGISTRY") or "数据/模型注册表.json"
+
+
+def model_registry_list():
+    """读取本地模型注册表（版本快照列表 + Champion 标记）。"""
+    reg = model_ops.load_registry()
+    champion = next((v for v in reg.get("versions") or [] if v.get("champion")), None)
+    return {
+        "registry": reg,
+        "champion": champion,
+        "count": len(reg.get("versions") or []),
+        "storage": _registry_storage(),
+        "modelVersion": MODEL_VERSION,
+    }
+
+
+def model_registry_register(req):
+    """把当前参数下的评测结果登记为模型版本快照（首个版本自动成为 Champion）。"""
+    req = req if isinstance(req, dict) else {}
+    ds, data_file, half_life, ridge, max_tests, start = _model_eval_req(req)
+    bench_req = {"dataFile": data_file, "halfLife": half_life,
+                 "ridge": ridge, "maxTests": max_tests}
+    if start:
+        bench_req["start"] = start
+    if data_file == MANUAL_KEY:
+        bench_req["matches"] = req.get("matches")
+    bench = model_benchmark(bench_req)
+    model, _ = get_model(ds, half_life, ridge)
+    label = str(req.get("label") or "").strip()[:60]
+    if not label:
+        label = "模型快照 %s" % time.strftime("%Y-%m-%d %H:%M")
+    notes = str(req.get("notes") or "").strip()[:400]
+    entry = {
+        "label": label,
+        "notes": notes,
+        "dataFile": ds["info"].get("file") or data_file,
+        "fingerprint": model_ops.data_fingerprint(ds["matches"]),
+        "modelVersion": MODEL_VERSION,
+        "params": {
+            "halfLife": half_life,
+            "ridge": ridge,
+            "rho": model.get("rho"),
+            "drawBoost": model.get("draw_boost"),
+            "nMatches": model.get("n_matches"),
+            "nTeams": len(model.get("attack") or {}),
+            "homeAwaySplit": bool(model.get("home_away_split")),
+        },
+        "metrics": {k: (bench.get("metrics") or {}).get(k) for k in
+                    ("n", "acc1x2", "ll1x2", "brier1x2", "ece1x2",
+                     "accOU", "llOU", "accBtts", "accHcap", "improvement")},
+        "ci95": bench.get("ci95"),
+        "significance": bench.get("significance"),
+        "benchmarkN": bench.get("n"),
+        "maxTests": max_tests,
+        "createdBy": "web",
+    }
+    out = model_ops.register_version(entry)
+    out["modelVersion"] = MODEL_VERSION
+    return out
+
+
+def model_registry_champion(req):
+    """将指定版本设为 Champion。"""
+    vid = str((req if isinstance(req, dict) else {}).get("id") or "").strip()
+    out = model_ops.set_champion(vid)
+    out["modelVersion"] = MODEL_VERSION
+    return out
+
+
+def model_registry_delete(req):
+    """删除指定版本；删 Champion 时自动提升最新剩余版本。"""
+    vid = str((req if isinstance(req, dict) else {}).get("id") or "").strip()
+    out = model_ops.delete_version(vid)
+    out["modelVersion"] = MODEL_VERSION
+    return out
 
 
 # ---------------------------------------------------------------------
@@ -2385,37 +2987,20 @@ def team_detail(req):
 
     rows = []
     cfg = load_league_cfg()
-    lg_map = dict(cfg["teams"])
-    lg_str = dict(cfg["leagues"])
-    for t in model["attack"]:
-        if t not in lg_map and LEAGUE_GUESS.get(t):
-            lg_map[t] = LEAGUE_GUESS[t]
-    for lg in set(lg_map.values()):
-        lg_str.setdefault(lg, DEFAULT_LEAGUE_STRENGTH.get(lg, 0.8))
-    cred = rank_credibility(ds["matches"], lg_map, lg_str)
-    for t in model["attack"]:
-        att = math.exp(model["attack"][t])
-        dfn = math.exp(model["defense"][t])
-        overall = att / dfn if dfn > 0 else 0.0
-        c = cred.get(t) or {"sos": OPP_BASE, "trust": 0.0}
-        rows.append({"team": t, "games": model["games"].get(t, 0),
-                     "attack": att, "defense": dfn,
-                     "overall": overall,
-                     "sos": c["sos"], "trust": c["trust"],
-                     "refOverall": overall * c["sos"] * c["trust"]})
-    me = next(r for r in rows if r["team"] == team)
+    base = _rank_base(ds, model)
+    rows = base["rows"]
+    me = base["by_team"][team]
     # 与实力榜默认口径一致：按「参考综合」精确值排序后枚举名次
-    order = sorted(rows, key=lambda r: -r["refOverall"])
-    rank_overall = next(i for i, r in enumerate(order, 1) if r["team"] == team)
-    rank_attack = 1 + sum(1 for r in rows if r["attack"] > me["attack"] + 1e-12)
-    rank_defense = 1 + sum(1 for r in rows if r["defense"] < me["defense"] - 1e-12)
+    rank_overall = base["rank_overall"][team]
+    rank_attack = base["rank_attack"][team]
+    rank_defense = base["rank_defense"][team]
 
     def blank():
         return {"games": 0, "w": 0, "d": 0, "l": 0, "gf": 0, "ga": 0}
 
     total, home, away = blank(), blank(), blank()
     recent = []
-    for m in ds["matches"]:
+    for m in team_match_index(ds).get(team) or []:
         if m["home"] == team:
             venue, gf, ga, opp, box = "H", m["hg"], m["ag"], m["away"], home
         elif m["away"] == team:
@@ -2525,41 +3110,23 @@ def compare_teams(req):
         raise ValueError("选两支不同的球队才能对比")
 
     # 联赛归属与强度（静态配置口径，与实力榜「跨联综合」一致）
-    cfg = load_league_cfg()
-    league_of = dict(cfg["teams"])
-    league_str = dict(cfg["leagues"])
-    for t in model["attack"]:
-        if t not in league_of and LEAGUE_GUESS.get(t):
-            league_of[t] = LEAGUE_GUESS[t]
-    for lg in set(league_of.values()):
-        league_str.setdefault(lg, DEFAULT_LEAGUE_STRENGTH.get(lg, 0.8))
-
-    cred = rank_credibility(ds["matches"], league_of, league_str)
-    rows = []
-    for t in model["attack"]:
-        att = math.exp(model["attack"][t])
-        dfn = math.exp(model["defense"][t])
-        overall = att / dfn if dfn > 0 else 0.0
-        c = cred.get(t) or {"sos": OPP_BASE, "trust": 0.0}
-        rows.append({"team": t, "games": model["games"].get(t, 0),
-                     "attack": att, "defense": dfn,
-                     "overall": overall,
-                     "sos": c["sos"], "trust": c["trust"],
-                     "refOverall": overall * c["sos"] * c["trust"]})
+    base = _rank_base(ds, model)
+    rows = base["rows"]
+    league_of = base["league_of"]
+    league_str = base["league_str"]
 
     def profile(team):
-        me = next(r for r in rows if r["team"] == team)
+        me = base["by_team"][team]
         # 与实力榜默认口径一致：按「参考综合」精确值排序后枚举名次
-        order = sorted(rows, key=lambda r: -r["refOverall"])
-        rank_overall = next(i for i, r in enumerate(order, 1) if r["team"] == team)
-        rank_attack = 1 + sum(1 for r in rows if r["attack"] > me["attack"] + 1e-12)
-        rank_defense = 1 + sum(1 for r in rows if r["defense"] < me["defense"] - 1e-12)
+        rank_overall = base["rank_overall"][team]
+        rank_attack = base["rank_attack"][team]
+        rank_defense = base["rank_defense"][team]
 
         def blank():
             return {"games": 0, "w": 0, "d": 0, "l": 0, "gf": 0, "ga": 0}
 
         total, home, away = blank(), blank(), blank()
-        for m in ds["matches"]:
+        for m in team_match_index(ds).get(team) or []:
             if m["home"] == team:
                 gf, ga, box = m["hg"], m["ag"], home
             elif m["away"] == team:
@@ -2580,13 +3147,13 @@ def compare_teams(req):
             bx["ppg"] = round(bx["pts"] / g, 2)
 
         # 对「联赛平均对手」的预期得失球（不含赛前修正）
-        base = model["league_avg_goals"] / 2.0
+        avg_base = model["league_avg_goals"] / 2.0
         hadv = math.exp(model["home_adv"])
         vs_avg = {
-            "homeFor": round(base * me["attack"] * hadv, 2),
-            "homeAgainst": round(base * me["defense"], 2),
-            "awayFor": round(base * me["attack"], 2),
-            "awayAgainst": round(base * me["defense"] * hadv, 2),
+            "homeFor": round(avg_base * me["attack"] * hadv, 2),
+            "homeAgainst": round(avg_base * me["defense"], 2),
+            "awayFor": round(avg_base * me["attack"], 2),
+            "awayAgainst": round(avg_base * me["defense"] * hadv, 2),
         }
         lg = league_of.get(team)
         strength = league_str.get(lg) if lg else None
@@ -2604,7 +3171,7 @@ def compare_teams(req):
             "rankDefense": rank_defense,
             "nTeams": len(rows),
             "total": total, "home": home, "away": away,
-            "recentForm": recent_form(ds["matches"], team),
+            "recentForm": recent_form(ds, team),
             "vsAvg": vs_avg,
             "league": lg, "strength": strength,
             "crossOverall": round(me["overall"] * strength, 3) if strength else None,
@@ -2612,8 +3179,9 @@ def compare_teams(req):
 
     pa, pb = profile(a), profile(b)
 
-    # 历史交锋（A 视角）
-    pairs = [m for m in ds["matches"] if {m["home"], m["away"]} == {a, b}]
+    # 历史交锋（A 视角，走球队索引）
+    pairs = [m for m in team_match_index(ds).get(a, [])
+             if m["home"] == b or m["away"] == b]
     pairs.sort(key=lambda m: m["date"], reverse=True)
     a_wins = draws = b_wins = 0
     gf_a = ga_a = 0
@@ -2944,6 +3512,7 @@ def rename_team(req):
         with open(LEAGUE_FILE, "w", encoding="utf-8") as f:
             json.dump({"leagues": cfg["leagues"], "teams": cfg["teams"]}, f,
                       ensure_ascii=False, indent=1)
+        _invalidate_league_cfg()
 
     return {"dataset": load_dataset(full)["info"], "renamed": hit,
             "team": new, "backup": os.path.basename(bak)}
@@ -2966,7 +3535,49 @@ def set_team_league(req):
     with open(LEAGUE_FILE, "w", encoding="utf-8") as f:
         json.dump({"leagues": cfg["leagues"], "teams": cfg["teams"]}, f,
                   ensure_ascii=False, indent=1)
+    _invalidate_league_cfg()
     return {"team": team, "league": league or None}
+
+
+def _last_user_text(messages):
+    """取最后一条 user 消息的纯文本（兼容多模态 content 数组）。"""
+    for m in reversed(messages or []):
+        if not isinstance(m, dict) or str(m.get("role") or "") != "user":
+            continue
+        content = m.get("content")
+        if isinstance(content, str):
+            return content.strip()
+        if isinstance(content, list):
+            parts = [str(p.get("text") or "") for p in content
+                     if isinstance(p, dict) and p.get("type") == "text"]
+            return "\n".join(x for x in parts if x).strip()
+        return str(content or "").strip()
+    return ""
+
+
+def _public_multimodal(mm):
+    """多模态转述结果的对外精简视图（同步 JSON 用）。"""
+    src = mm if isinstance(mm, dict) else {}
+    rows = []
+    for it in src.get("items") or []:
+        if not isinstance(it, dict):
+            continue
+        rows.append({
+            "index": int(it.get("index") or 0),
+            "ok": bool(it.get("ok")),
+            "chars": int(it.get("chars") or 0),
+            "ms": int(it.get("ms") or 0),
+            "error": str(it.get("error") or ""),
+            "image": it.get("image") if isinstance(it.get("image"), dict) else {},
+        })
+    return {
+        "enabled": bool(src.get("enabled")),
+        "count": int(src.get("count") or 0),
+        "model": str(src.get("model") or ""),
+        "ms": int(src.get("ms") or 0),
+        "error": str(src.get("error") or ""),
+        "items": rows,
+    }
 
 
 # ---------------------------------------------------------------------
@@ -2974,6 +3585,8 @@ def set_team_league(req):
 # ---------------------------------------------------------------------
 class Handler(BaseHTTPRequestHandler):
     server_version = "FootballConsole/1.0"
+    timeout = 60                     # 单连接读写超时，防止僵死客户端长期占用线程
+    MAX_BODY_BYTES = 50 * 1024 * 1024
 
     def log_message(self, fmt, *args):
         sys.stderr.write("  %s\n" % (fmt % args))
@@ -2981,21 +3594,38 @@ class Handler(BaseHTTPRequestHandler):
     # ---------- 基础 ----------
     def send_json(self, obj, status=200):
         body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
-        self.send_response(status)
-        self.send_header("Content-Type", "application/json; charset=utf-8")
-        self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "no-store")
-        self.end_headers()
-        self.wfile.write(body)
+        try:
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            pass                     # 浏览器/客户端已断开，不必再写
 
     def send_error_json(self, msg, status=400):
         self.send_json({"error": str(msg).strip("'\"")}, status)
 
     def read_json(self):
-        length = int(self.headers.get("Content-Length") or 0)
-        if length <= 0:
+        raw_len = self.headers.get("Content-Length")
+        try:
+            length = int(raw_len) if raw_len else 0
+        except (TypeError, ValueError):
+            raise ValueError("请求头 Content-Length 不合法")
+        if length < 0:
+            raise ValueError("请求头 Content-Length 不合法")
+        if length == 0:
             return {}
-        return json.loads(self.rfile.read(length).decode("utf-8"))
+        if length > self.MAX_BODY_BYTES:
+            raise ValueError("请求内容太大（超过 50MB）")
+        raw = self.rfile.read(length)
+        if len(raw) < length:
+            raise ValueError("请求内容不完整，请重试")
+        try:
+            return json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            raise ValueError("请求内容不是合法的 JSON")
 
     def serve_static(self, path):
         if path in ("/", ""):
@@ -3016,7 +3646,7 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def _ai_chat(self, req):
-        """AI 助手对话：LangGraph/AutoGen/RAG 编排，默认 NDJSON 流式，stream=False 走同步 JSON。"""
+        """AI 助手对话：LangGraph/AutoGen/RAG/多模态编排，默认 NDJSON 流式，stream=False 走同步 JSON。"""
         messages = req.get("messages")
         if not isinstance(messages, list) or not messages:
             raise ValueError("缺少对话内容（messages）")
@@ -3025,10 +3655,24 @@ class Handler(BaseHTTPRequestHandler):
         tool_specs, registry = agent_tools.build_tools()
         context = req.get("context") if isinstance(req.get("context"), dict) else {}
         engine = req.get("engine") if req.get("engine") else None
+        raw_images = req.get("images")
+        images = multimodal.validate_images(raw_images) if raw_images else []
+        question = _last_user_text(messages)
         if req.get("stream") is False:
-            self.send_json(agent_graph.run_chat(
-                messages, tool_specs, registry, config=cfg, context=context,
-                engine=engine))
+            call_messages = messages
+            mm_info = None
+            if images:
+                mm_info = multimodal.process_images(images, question=question,
+                                                    config=cfg)
+                call_messages = multimodal.inject_into_messages(
+                    messages, mm_info.get("context") or "")
+            result = agent_graph.run_chat(
+                call_messages, tool_specs, registry, config=cfg, context=context,
+                engine=engine)
+            if mm_info is not None and isinstance(result, dict):
+                result = dict(result)
+                result["multimodal"] = _public_multimodal(mm_info)
+            self.send_json(result)
             return
 
         # HTTP/1.0 无 Content-Length：靠 Connection: close 告知客户端流结束
@@ -3052,7 +3696,17 @@ class Handler(BaseHTTPRequestHandler):
                 closed[0] = True
 
         try:
-            agent_graph.run_chat(messages, tool_specs, registry,
+            call_messages = messages
+            if images:
+                try:
+                    mm_info = multimodal.process_images(
+                        images, question=question, config=cfg, on_event=write_ev)
+                except multimodal.ImageError as e:
+                    write_ev({"type": "error", "error": str(e)})
+                    return
+                call_messages = multimodal.inject_into_messages(
+                    messages, mm_info.get("context") or "")
+            agent_graph.run_chat(call_messages, tool_specs, registry,
                                  on_event=write_ev, config=cfg, context=context,
                                  engine=engine)
         except llm_agent.LLMError as e:
@@ -3136,6 +3790,67 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/ai/status":
                 self.send_json(agent_graph.stack_status())
                 return
+            if path == "/api/ai/prompts":
+                qs = parse_qs(urlparse(self.path).query)
+                q = (qs.get("q") or [""])[0]
+                cat = (qs.get("category") or [""])[0]
+                items = prompt_templates.list_templates(category=cat, q=q)
+                self.send_json({
+                    "query": q, "category": cat, "total": len(items),
+                    "items": items,
+                    "categories": prompt_templates.list_categories(),
+                    "stats": prompt_templates.stats(),
+                })
+                return
+            if path == "/api/ai/glossary":
+                qs = parse_qs(urlparse(self.path).query)
+                q = (qs.get("q") or [""])[0]
+                cat = (qs.get("category") or [""])[0]
+                try:
+                    limit = int((qs.get("limit") or ["200"])[0])
+                except ValueError:
+                    limit = 200
+                terms = ai_glossary.search_terms(q, category=cat, limit=limit)
+                out = {
+                    "query": q, "category": cat, "total": len(terms),
+                    "items": terms,
+                    "categories": ai_glossary.list_categories(),
+                    "stats": ai_glossary.stats(),
+                }
+                term_key = (qs.get("term") or [""])[0].strip()
+                if term_key:
+                    out["detail"] = ai_glossary.explain_term(term_key)
+                self.send_json(out)
+                return
+            if path == "/api/model/performance":
+                qs = parse_qs(urlparse(self.path).query)
+                req = {
+                    "dataFile": (qs.get("file") or [""])[0],
+                    "halfLife": (qs.get("halfLife") or [""])[0],
+                    "ridge": (qs.get("ridge") or [""])[0],
+                    "maxTests": (qs.get("maxTests") or [""])[0],
+                }
+                self.send_json(model_performance(req))
+                return
+            if path in ("/api/model/card", "/api/model/benchmark",
+                        "/api/model/drift", "/api/model/registry"):
+                if path == "/api/model/registry":
+                    self.send_json(model_registry_list())
+                    return
+                qs = parse_qs(urlparse(self.path).query)
+                req = {
+                    "dataFile": (qs.get("file") or [""])[0],
+                    "halfLife": (qs.get("halfLife") or [""])[0],
+                    "ridge": (qs.get("ridge") or [""])[0],
+                    "maxTests": (qs.get("maxTests") or [""])[0],
+                }
+                if path == "/api/model/card":
+                    self.send_json(model_card(req))
+                elif path == "/api/model/benchmark":
+                    self.send_json(model_benchmark(req))
+                else:
+                    self.send_json(model_drift(req))
+                return
             if path == "/api/kb/status":
                 self.send_json(knowledge_base.status())
                 return
@@ -3165,9 +3880,7 @@ class Handler(BaseHTTPRequestHandler):
                 # 队徽：已解析的 中文队名→FotMob id；缺失的触发后台增量解析
                 try:
                     ds0 = load_dataset(DB_FILE)
-                    teams0 = [m["home"] for m in ds0["matches"]] + \
-                             [m["away"] for m in ds0["matches"]]
-                    team_logos.resolve_missing(sorted(set(teams0)))
+                    team_logos.resolve_missing(list(ds0["info"].get("teamList") or []))
                 except Exception:
                     pass
                 self.send_json({"logos": team_logos.get_all(),
@@ -3189,7 +3902,7 @@ class Handler(BaseHTTPRequestHandler):
                                 "total": len(ms), "rows": list(reversed(rows))})
                 return
             self.serve_static(path)
-        except (BrokenPipeError, ConnectionResetError):
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
             pass
         except ValueError as e:
             self.send_error_json(e, 400)
@@ -3210,6 +3923,32 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_json(saved)
             elif path == "/api/ai/test":
                 self.send_json(llm_agent.test_connection(req))
+            elif path == "/api/ai/prompts/preview":
+                tid = str(req.get("id") or req.get("template") or "").strip()
+                if not tid:
+                    raise ValueError("缺少模板 id")
+                tpl = prompt_templates.get_template(tid)
+                merged = dict(tpl.get("sample") or {})
+                raw_vars = req.get("variables")
+                if isinstance(raw_vars, dict):
+                    for k, v in raw_vars.items():
+                        merged[str(k)] = "" if v is None else str(v)
+                rendered = prompt_templates.render(tid, merged)
+                self.send_json({
+                    "id": tpl["id"], "name": tpl["name"],
+                    "version": tpl["version"], "category": tpl["category"],
+                    "categoryLabel": tpl["categoryLabel"],
+                    "variables": tpl["variables"], "content": rendered,
+                    "chars": len(rendered),
+                    "estimatedTokens": prompt_templates.estimate_tokens(rendered),
+                })
+            elif path == "/api/ai/langchain/rag":
+                q = str(req.get("question") or req.get("q") or "").strip()
+                if not q:
+                    raise ValueError("缺少问题（question）")
+                ctx = req.get("context")
+                self.send_json(langchain_bridge.rag_qa(
+                    q, context=None if ctx is None else str(ctx)))
             elif path == "/api/kb/add":
                 out = knowledge_base.upsert_doc(req.get("title"), req.get("content"),
                                                 doc_id=req.get("id"))
@@ -3225,6 +3964,18 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_json(analyze(req))
             elif path == "/api/backtest":
                 self.send_json(run_backtest(req))
+            elif path == "/api/model/benchmark":
+                self.send_json(model_benchmark(req))
+            elif path == "/api/model/card":
+                self.send_json(model_card(req))
+            elif path == "/api/model/drift":
+                self.send_json(model_drift(req))
+            elif path == "/api/model/registry":
+                self.send_json(model_registry_register(req))
+            elif path == "/api/model/registry/champion":
+                self.send_json(model_registry_champion(req))
+            elif path == "/api/model/registry/delete":
+                self.send_json(model_registry_delete(req))
             elif path == "/api/upload":
                 self.send_json({"dataset": save_upload(req.get("name"), req.get("data") or "")})
             elif path == "/api/manual/save":
@@ -3275,7 +4026,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_json(save_fixture_score(req))
             else:
                 self.send_error_json("未知接口：%s" % path, 404)
-        except (BrokenPipeError, ConnectionResetError):
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
             pass
         except (ValueError, KeyError, FileNotFoundError) as e:
             self.send_error_json(e, 400)
@@ -3298,22 +4049,39 @@ def main():
     except Exception:
         pass
 
+    try:                             # 缩短 GIL 切换间隔，长计算时其它请求更易穿插
+        sys.setswitchinterval(0.002)
+    except Exception:
+        pass
+
     ensure_db()                      # 首次启动：旧数据源合并成唯一数据库
-    try:                             # 知识库：后台预热 RAG 索引（不阻塞启动）
-        threading.Thread(target=lambda: knowledge_base.status(light=True),
-                         daemon=True).start()
+
+    def _prewarm():
+        # 知识库 RAG 索引 + AI 栈（langgraph / autogen）后台预热，避免首个请求卡顿
+        for fn in (lambda: knowledge_base.status(light=True),
+                   autogen_agents.prewarm,
+                   langchain_bridge.prewarm,
+                   multimodal.status,
+                   agent_graph.stack_status):
+            try:
+                fn()
+            except Exception:
+                pass
+
+    try:
+        threading.Thread(target=_prewarm, daemon=True).start()
     except Exception:
         pass
     player_stats.start_scheduler()   # 球员榜：每天 00:05 自动爬取，启动时缺数据就补抓
     try:                             # 队徽：启动后台补全缺失的 FotMob id（不阻塞启动）
         ds0 = load_dataset(DB_FILE)
-        teams0 = sorted({m["home"] for m in ds0["matches"]} |
-                        {m["away"] for m in ds0["matches"]})
-        team_logos.resolve_missing(teams0)
+        teams0 = ds0["info"].get("teamList") or []
+        team_logos.resolve_missing(list(teams0))
     except Exception:
         traceback.print_exc()
 
     srv = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    srv.daemon_threads = True        # 退出时不等待长请求线程，避免 Ctrl+C 卡住
     url = "http://127.0.0.1:%d" % port
     print("=" * 60)
     print("  足球分析控制台已启动")

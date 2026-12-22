@@ -351,6 +351,26 @@ def _tau(x, y, lh, la, rho):
     return max(v, 1e-9)
 
 
+def _center_split(aat, adf, mu, hadv):
+    """主客场拆分项中心化，同时做等价重参数化保证所有主/客 λ 不变。
+
+    记 x = mean(aat) - mean(adf)。中心化 aat-=x1、adf-=x2 后：
+      主队 log λ 偏移 -(x1-x2) = -x，客队 log λ 偏移 +(x1-x2) = +x。
+    hadv 只作用于主队，因此必须同时把 mu 减 x、hadv 加 2x 才能两边抵消；
+    若只把 x 加到 hadv，客队 λ 会白白乘 exp(x) 产生系统性偏移。
+    """
+    T = len(aat)
+    maa = sum(aat) / T
+    mda = sum(adf) / T
+    for t in range(T):
+        aat[t] -= maa
+        adf[t] -= mda
+    x = maa - mda
+    mu -= x
+    hadv += 2.0 * x
+    return mu, hadv
+
+
 def fit_model(matches, half_life_days=120.0, ridge=0.16,
               max_iter=400, tol=1e-8, ref_date=None, verbose=False, split_min=12.0,
               form_half_life=0.0, form_ridge=0.5, weight_of=None):
@@ -374,12 +394,14 @@ def fit_model(matches, half_life_days=120.0, ridge=0.16,
     ms = sorted(matches, key=lambda m: m["date"])
     ref = ref_date or ms[-1]["date"]
     teams = sorted({m["home"] for m in ms} | {m["away"] for m in ms})
+    T = len(teams)
+    tid = {t: k for k, t in enumerate(teams)}
 
     n = len(ms)
     hg = [m["hg"] for m in ms]
     ag = [m["ag"] for m in ms]
-    hi = [m["home"] for m in ms]
-    ai = [m["away"] for m in ms]
+    hi = [tid[m["home"]] for m in ms]
+    ai = [tid[m["away"]] for m in ms]
 
     hl = max(float(half_life_days), 1e-6)
     w = [0.5 ** (max((ref - m["date"]).days, 0) / hl) for m in ms]
@@ -387,16 +409,37 @@ def fit_model(matches, half_life_days=120.0, ridge=0.16,
         w = [x * max(float(weight_of(m)), 0.0) for x, m in zip(w, ms)]
     W = sum(w)
 
-    home_idx = {t: [] for t in teams}
-    away_idx = {t: [] for t in teams}
+    # 整型下标 + list 代替字典：坐标牛顿的内层循环是拟合热点
+    home_idx = [[] for _ in range(T)]
+    away_idx = [[] for _ in range(T)]
+    wt = [0.0] * T
+    # 预累加与参数无关的加权进球常量项：每轮只需累加 w·λ，梯度由「常量 - 累加项」得到
+    whg = [w[i] * hg[i] for i in range(n)]
+    wag = [w[i] * ag[i] for i in range(n)]
+    c_hg = [0.0] * T                  # 各队主场 w·hg
+    c_ag = [0.0] * T                  # 各队客场 w·ag
+    c_home_ag = [0.0] * T             # 各队主场 w·ag
+    c_away_hg = [0.0] * T             # 各队客场 w·hg
     for i in range(n):
-        home_idx[hi[i]].append(i)
-        away_idx[ai[i]].append(i)
+        h = hi[i]
+        a = ai[i]
+        wi = w[i]
+        home_idx[h].append(i)
+        away_idx[a].append(i)
+        wt[h] += wi
+        wt[a] += wi
+        c_hg[h] += whg[i]
+        c_ag[a] += wag[i]
+        c_home_ag[h] += wag[i]
+        c_away_hg[a] += whg[i]
+    c_att = [c_hg[t] + c_ag[t] for t in range(T)]
+    c_def = [c_home_ag[t] + c_away_hg[t] for t in range(T)]
+    total_whg = sum(whg)
 
-    att = {t: 0.0 for t in teams}
-    dfn = {t: 0.0 for t in teams}
-    aat = {t: 0.0 for t in teams}       # 主场进攻溢价（客场取反）
-    adf = {t: 0.0 for t in teams}       # 客场防守溢价（主场取反）
+    att = [0.0] * T
+    dfn = [0.0] * T
+    aat = [0.0] * T                     # 主场进攻溢价（客场取反）
+    adf = [0.0] * T                     # 客场防守溢价（主场取反）
     total_goals = sum((hg[i] + ag[i]) * w[i] for i in range(n))
     mu = math.log(max(total_goals, 1e-6) / W / 2.0)
     hadv = math.log(1.10)
@@ -405,8 +448,8 @@ def fit_model(matches, half_life_days=120.0, ridge=0.16,
     use_form = bool(form_half_life and form_half_life > 0)
     fhl = max(float(form_half_life or 1.0), 1e-6)
     wf = [0.5 ** (max((ref - m["date"]).days, 0) / fhl) for m in ms] if use_form else w
-    fatt = {t: 0.0 for t in teams}
-    fdfn = {t: 0.0 for t in teams}
+    fatt = [0.0] * T
+    fdfn = [0.0] * T
     lam_form = max(form_ridge, 0.0) * RIDGE_SCALE
 
     # 岭惩罚强度 = ridge × RIDGE_SCALE（先验精度，与球队数量无关）。
@@ -417,149 +460,208 @@ def fit_model(matches, half_life_days=120.0, ridge=0.16,
     limit = 0.5                     # 单步最大步长（信赖域半径）
 
     # 主客场拆分：加权出场太少就不拆，否则只会拟合噪声
-    wt = {t: 0.0 for t in teams}
-    for i in range(n):
-        wt[hi[i]] += w[i]
-        wt[ai[i]] += w[i]
-    games_per_team = sum(wt.values()) / 2.0 / len(teams)
-    use_split = games_per_team >= split_min and len(teams) >= 4
+    games_per_team = sum(wt) / 2.0 / T
+    use_split = games_per_team >= split_min and T >= 4
 
+    rng_T = range(T)
+    _exp = math.exp
+    _log = math.log
+
+    # 预计算每场的线性预测 z = log λ 与 λ = exp(z)。
+    # log(exp(z)) 直接用 z 计算对数似然，省去每次 objective 的 2n 次 math.log。
     def lam_all():
-        lh = [0.0] * n
-        la = [0.0] * n
-        for i in range(n):
-            fh = (fatt[hi[i]] + fdfn[ai[i]]) if use_form else 0.0
-            fa = (fatt[ai[i]] + fdfn[hi[i]]) if use_form else 0.0
-            lh[i] = math.exp(mu + hadv + att[hi[i]] + aat[hi[i]] + dfn[ai[i]] - adf[ai[i]] + fh)
-            la[i] = math.exp(mu + att[ai[i]] - aat[ai[i]] + dfn[hi[i]] + adf[hi[i]] + fa)
-        return lh, la
+        zh = [0.0] * n
+        za = [0.0] * n
+        if use_split:
+            if use_form:
+                for i in range(n):
+                    h = hi[i]; a = ai[i]
+                    zh[i] = mu + hadv + att[h] + aat[h] + dfn[a] - adf[a] + fatt[h] + fdfn[a]
+                    za[i] = mu + att[a] - aat[a] + dfn[h] + adf[h] + fatt[a] + fdfn[h]
+            else:
+                for i in range(n):
+                    h = hi[i]; a = ai[i]
+                    zh[i] = mu + hadv + att[h] + aat[h] + dfn[a] - adf[a]
+                    za[i] = mu + att[a] - aat[a] + dfn[h] + adf[h]
+        else:
+            if use_form:
+                for i in range(n):
+                    h = hi[i]; a = ai[i]
+                    zh[i] = mu + hadv + att[h] + dfn[a] + fatt[h] + fdfn[a]
+                    za[i] = mu + att[a] + dfn[h] + fatt[a] + fdfn[h]
+            else:
+                base_h = mu + hadv
+                for i in range(n):
+                    h = hi[i]; a = ai[i]
+                    zh[i] = base_h + att[h] + dfn[a]
+                    za[i] = mu + att[a] + dfn[h]
+        lh = [_exp(z) for z in zh]
+        la = [_exp(z) for z in za]
+        return lh, la, zh, za
 
-    def loglik(lh, la):
-        s = 0.0
-        for i in range(n):
-            s += w[i] * (hg[i] * math.log(max(lh[i], 1e-12)) - lh[i])
-            s += w[i] * (ag[i] * math.log(max(la[i], 1e-12)) - la[i])
-        return s
-
-    def objective(lh, la):
+    def objective(lh, la, zh, za):
         pen = pen_form = 0.0
-        for t in teams:
+        for t in rng_T:
             pen += att[t] * att[t] + dfn[t] * dfn[t]
             if use_split:
                 pen += aat[t] * aat[t] + adf[t] * adf[t]
             if use_form:
                 pen_form += fatt[t] * fatt[t] + fdfn[t] * fdfn[t]
-        return loglik(lh, la) - 0.5 * (lam_reg * pen + lam_form * pen_form)
+        s = 0.0
+        for i in range(n):
+            s += w[i] * (hg[i] * zh[i] - lh[i])
+            s += w[i] * (ag[i] * za[i] - la[i])
+        return s - 0.5 * (lam_reg * pen + lam_form * pen_form)
 
     best = None                     # (目标值, att, dfn, aat, adf, mu, hadv, fatt, fdfn)
     prev_obj = None
-    lh, la = lam_all()
-    best = (objective(lh, la), dict(att), dict(dfn), dict(aat), dict(adf), mu, hadv,
-            dict(fatt), dict(fdfn))
+    lh, la, zh, za = lam_all()
+    best = (objective(lh, la, zh, za), list(att), list(dfn), list(aat), list(adf), mu, hadv,
+            list(fatt), list(fdfn))
 
     for _ in range(max_iter):
         # --- 进攻 ---
-        lh, la = lam_all()
+        lh, la, zh, za = lam_all()
         max_step = 0.0
-        for t in teams:
-            g = h = 0.0
-            for i in home_idx[t]:
-                g += w[i] * (hg[i] - lh[i]); h += w[i] * lh[i]
-            for i in away_idx[t]:
-                g += w[i] * (ag[i] - la[i]); h += w[i] * la[i]
+        acc = [0.0] * T
+        for i in range(n):
+            wi = w[i]
+            acc[hi[i]] += wi * lh[i]
+            acc[ai[i]] += wi * la[i]
+        for t in rng_T:
+            h = acc[t]
+            g = c_att[t] - h
             denom = h + lam_reg
             step = (g - lam_reg * att[t]) / denom if denom > 0 else 0.0
-            step = max(-limit, min(limit, step))
-            att[t] = max(-LIM, min(LIM, att[t] + step))
-            max_step = max(max_step, abs(step))
+            if step > limit:
+                step = limit
+            elif step < -limit:
+                step = -limit
+            v = att[t] + step
+            att[t] = LIM if v > LIM else (-LIM if v < -LIM else v)
+            if step < 0:
+                step = -step
+            if step > max_step:
+                max_step = step
 
         # --- 防守 ---
-        lh, la = lam_all()
-        for t in teams:
-            g = h = 0.0
-            for i in home_idx[t]:          # t 主场 → 影响客队 λ
-                g += w[i] * (ag[i] - la[i]); h += w[i] * la[i]
-            for i in away_idx[t]:          # t 客场 → 影响主队 λ
-                g += w[i] * (hg[i] - lh[i]); h += w[i] * lh[i]
+        lh, la, zh, za = lam_all()
+        acc = [0.0] * T
+        for i in range(n):
+            wi = w[i]
+            acc[hi[i]] += wi * la[i]          # t 主场 → 影响客队 λ
+            acc[ai[i]] += wi * lh[i]          # t 客场 → 影响主队 λ
+        for t in rng_T:
+            h = acc[t]
+            g = c_def[t] - h
             denom = h + lam_reg
             step = (g - lam_reg * dfn[t]) / denom if denom > 0 else 0.0
-            step = max(-limit, min(limit, step))
-            dfn[t] = max(-LIM, min(LIM, dfn[t] + step))
-            max_step = max(max_step, abs(step))
+            if step > limit:
+                step = limit
+            elif step < -limit:
+                step = -limit
+            v = dfn[t] + step
+            dfn[t] = LIM if v > LIM else (-LIM if v < -LIM else v)
+            if step < 0:
+                step = -step
+            if step > max_step:
+                max_step = step
 
         # --- 主客场拆分（样本够才启用）---
         if use_split:
-            lh, la = lam_all()
-            for t in teams:
-                g = h = 0.0
-                for i in home_idx[t]:              # t 主场：进攻溢价
-                    g += w[i] * (hg[i] - lh[i]); h += w[i] * lh[i]
-                for i in away_idx[t]:              # t 客场：取反
-                    g -= w[i] * (ag[i] - la[i]); h += w[i] * la[i]
+            lh, la, zh, za = lam_all()
+            p1 = [0.0] * T                # 主场 w·lh
+            p2 = [0.0] * T                # 客场 w·la
+            q1 = [0.0] * T                # 主场 w·la
+            q2 = [0.0] * T                # 客场 w·lh
+            for i in range(n):
+                h = hi[i]; a = ai[i]; wi = w[i]
+                wlh = wi * lh[i]
+                wla = wi * la[i]
+                p1[h] += wlh
+                p2[a] += wla
+                q1[h] += wla
+                q2[a] += wlh
+            for t in rng_T:
+                h = p1[t] + p2[t]              # t 主场：进攻溢价
+                g = c_hg[t] - c_ag[t] - (p1[t] - p2[t])
                 denom = h + lam_reg
                 step = (g - lam_reg * aat[t]) / denom if denom > 0 else 0.0
-                step = max(-limit, min(limit, step))
-                aat[t] = max(-LIM, min(LIM, aat[t] + step))
-                max_step = max(max_step, abs(step))
+                if step > limit:
+                    step = limit
+                elif step < -limit:
+                    step = -limit
+                v = aat[t] + step
+                aat[t] = LIM if v > LIM else (-LIM if v < -LIM else v)
+                if step < 0:
+                    step = -step
+                if step > max_step:
+                    max_step = step
 
-                g = h = 0.0
-                for i in home_idx[t]:              # t 主场：防守更稳（丢球更少）
-                    g += w[i] * (ag[i] - la[i]); h += w[i] * la[i]
-                for i in away_idx[t]:
-                    g -= w[i] * (hg[i] - lh[i]); h += w[i] * lh[i]
+                h = q1[t] + q2[t]              # t 主场：防守更稳（丢球更少）
+                g = c_home_ag[t] - c_away_hg[t] - (q1[t] - q2[t])
                 denom = h + lam_reg
                 step = (g - lam_reg * adf[t]) / denom if denom > 0 else 0.0
-                step = max(-limit, min(limit, step))
-                adf[t] = max(-LIM, min(LIM, adf[t] + step))
-                max_step = max(max_step, abs(step))
+                if step > limit:
+                    step = limit
+                elif step < -limit:
+                    step = -limit
+                v = adf[t] + step
+                adf[t] = LIM if v > LIM else (-LIM if v < -LIM else v)
+                if step < 0:
+                    step = -step
+                if step > max_step:
+                    max_step = step
 
         # --- 中心化（把公共部分收进 mu，保证可识别）---
-        ma = sum(att[t] for t in teams) / len(teams)
-        md = sum(dfn[t] for t in teams) / len(teams)
-        for t in teams:
+        ma = sum(att) / T
+        md = sum(dfn) / T
+        for t in rng_T:
             att[t] -= ma
             dfn[t] -= md
         mu += ma + md
         if use_split:
-            maa = sum(aat[t] for t in teams) / len(teams)
-            mda = sum(adf[t] for t in teams) / len(teams)
-            for t in teams:
-                aat[t] -= maa
-                adf[t] -= mda
-            hadv += maa - mda                # 拆分的公共部分归到主场优势
+            mu, hadv = _center_split(aat, adf, mu, hadv)
         if use_form:
-            mfa = sum(fatt[t] for t in teams) / len(teams)
-            mfd = sum(fdfn[t] for t in teams) / len(teams)
-            for t in teams:
+            mfa = sum(fatt) / T
+            mfd = sum(fdfn) / T
+            for t in rng_T:
                 fatt[t] -= mfa
                 fdfn[t] -= mfd
             mu += mfa + mfd                  # 联赛整体的近期趋势归入基准
 
         # --- 主场优势 ---
-        lh, la = lam_all()
-        g = h = 0.0
+        lh, la, zh, za = lam_all()
+        h = 0.0
         for i in range(n):
-            g += w[i] * (hg[i] - lh[i]); h += w[i] * lh[i]
+            h += w[i] * lh[i]
+        g = total_whg - h
         if h > 0:
-            hadv = max(-0.6, min(1.2, hadv + max(-limit, min(limit, g / h))))
-            max_step = max(max_step, abs(g / h))
+            raw_step = g / h
+            cstep = limit if raw_step > limit else (-limit if raw_step < -limit else raw_step)
+            hv = hadv + cstep
+            hadv = 1.2 if hv > 1.2 else (-0.6 if hv < -0.6 else hv)
+            if raw_step < 0:
+                raw_step = -raw_step
+            if raw_step > max_step:
+                max_step = raw_step
 
         # --- 目标下降就回退并缩小步长（保证单调改进）---
-        lh, la = lam_all()
-        cur = objective(lh, la)
+        lh, la, zh, za = lam_all()
+        cur = objective(lh, la, zh, za)
         if cur < best[0] - 1e-9:
-            att = dict(best[1])
-            dfn = dict(best[2])
-            aat = dict(best[3])
-            adf = dict(best[4])
+            att = list(best[1])
+            dfn = list(best[2])
+            aat = list(best[3])
+            adf = list(best[4])
             mu, hadv = best[5], best[6]
-            fatt = dict(best[7])
-            fdfn = dict(best[8])
+            fatt = list(best[7])
+            fdfn = list(best[8])
             limit = max(limit * 0.5, 0.02)
             continue
         if cur > best[0]:
-            best = (cur, dict(att), dict(dfn), dict(aat), dict(adf), mu, hadv,
-                    dict(fatt), dict(fdfn))
+            best = (cur, list(att), list(dfn), list(aat), list(adf), mu, hadv,
+                    list(fatt), list(fdfn))
 
         if max_step < 1e-7:
             break
@@ -572,9 +674,9 @@ def fit_model(matches, half_life_days=120.0, ridge=0.16,
     # λ 已包含长期预测，form 只负责解释「最近 vs 平时」的残差。
     if use_form:
         for _ in range(10):
-            lh, la = lam_all()
+            lh, la, zh, za = lam_all()
             max_step = 0.0
-            for t in teams:
+            for t in rng_T:
                 g = h = 0.0
                 for i in home_idx[t]:
                     g += wf[i] * (hg[i] - lh[i]); h += wf[i] * lh[i]
@@ -582,9 +684,16 @@ def fit_model(matches, half_life_days=120.0, ridge=0.16,
                     g += wf[i] * (ag[i] - la[i]); h += wf[i] * la[i]
                 denom = h + lam_form
                 step = (g - lam_form * fatt[t]) / denom if denom > 0 else 0.0
-                step = max(-0.5, min(0.5, step))
-                fatt[t] = max(-LIM, min(LIM, fatt[t] + step))
-                max_step = max(max_step, abs(step))
+                if step > 0.5:
+                    step = 0.5
+                elif step < -0.5:
+                    step = -0.5
+                v = fatt[t] + step
+                fatt[t] = LIM if v > LIM else (-LIM if v < -LIM else v)
+                if step < 0:
+                    step = -step
+                if step > max_step:
+                    max_step = step
 
                 g = h = 0.0
                 for i in home_idx[t]:
@@ -593,13 +702,20 @@ def fit_model(matches, half_life_days=120.0, ridge=0.16,
                     g += wf[i] * (hg[i] - lh[i]); h += wf[i] * lh[i]
                 denom = h + lam_form
                 step = (g - lam_form * fdfn[t]) / denom if denom > 0 else 0.0
-                step = max(-0.5, min(0.5, step))
-                fdfn[t] = max(-LIM, min(LIM, fdfn[t] + step))
-                max_step = max(max_step, abs(step))
+                if step > 0.5:
+                    step = 0.5
+                elif step < -0.5:
+                    step = -0.5
+                v = fdfn[t] + step
+                fdfn[t] = LIM if v > LIM else (-LIM if v < -LIM else v)
+                if step < 0:
+                    step = -step
+                if step > max_step:
+                    max_step = step
             # 中心化：联赛整体的近期趋势归入 mu，form 只留个体偏差
-            mfa = sum(fatt[t] for t in teams) / len(teams)
-            mfd = sum(fdfn[t] for t in teams) / len(teams)
-            for t in teams:
+            mfa = sum(fatt) / T
+            mfd = sum(fdfn) / T
+            for t in rng_T:
                 fatt[t] -= mfa
                 fdfn[t] -= mfd
             mu += mfa + mfd
@@ -607,18 +723,39 @@ def fit_model(matches, half_life_days=120.0, ridge=0.16,
                 break
 
     # --- 低分修正 rho：在 [-0.25, 0.25] 上搜加权似然峰 ---
-    lh, la = lam_all()
-    low = [(hg[i], ag[i], lh[i], la[i], w[i])
-           for i in range(n) if hg[i] <= 1 and ag[i] <= 1]
+    lh, la, zh, za = lam_all()
+    # 按四种低分格子预分组，rho 网格搜索时不必逐场判断
+    low00, low01, low10, low11 = [], [], [], []
+    for i in range(n):
+        x = hg[i]
+        y = ag[i]
+        if x <= 1 and y <= 1:
+            item = (lh[i], la[i], w[i])
+            if x == 0:
+                (low00 if y == 0 else low01).append(item)
+            else:
+                (low10 if y == 0 else low11).append(item)
 
     def rho_score(r):
         s = 0.0
-        for x, y, lh_i, la_i, wi in low:
-            s += wi * math.log(max(_tau(x, y, lh_i, la_i, r), 1e-12))
+        for lh_i, la_i, wi in low00:
+            v = 1.0 - lh_i * la_i * r
+            s += wi * _log(v if v > 1e-9 else 1e-9)
+        for lh_i, la_i, wi in low01:
+            v = 1.0 + lh_i * r
+            s += wi * _log(v if v > 1e-9 else 1e-9)
+        for lh_i, la_i, wi in low10:
+            v = 1.0 + la_i * r
+            s += wi * _log(v if v > 1e-9 else 1e-9)
+        for lh_i, la_i, wi in low11:
+            v = 1.0 - r
+            s += wi * _log(v if v > 1e-9 else 1e-9)
         return s - 0.5 * (r / 0.10) ** 2      # 很弱的先验，防小样本把 rho 拉飞
 
     # rho 的合法上界：保证 tau(0,0) 不被压成 0（大比分球队尤其要防）
-    prod = max([lh_i * la_i for x, y, lh_i, la_i, _ in low if x == 0 and y == 0] or [1.0])
+    prod = 1.0
+    if low00:
+        prod = max(lh_i * la_i for lh_i, la_i, _ in low00)
     r_cap = min(0.10, 0.9 / max(prod, 1e-6))
 
     best_rho, best_s = 0.0, -1e18
@@ -629,25 +766,91 @@ def fit_model(matches, half_life_days=120.0, ridge=0.16,
             best_s, best_rho = s, r
         r += 0.005
     r = max(best_rho - 0.005, -0.25)
-    while r <= min(best_rho + 0.005, r_cap) + 1e-12:      # 峰附近再细化一轮
+    r_end = min(best_rho + 0.005, r_cap)
+    while r <= r_end + 1e-12:      # 峰附近再细化一轮
         s = rho_score(r)
         if s > best_s:
             best_s, best_rho = s, r
         r += 0.0005
 
-    lh, la = lam_all()
+    # 平局校准：按泊松递推直接算「归一化后对角线和」，与 score_matrix 数值一致
+    lh, la, zh, za = lam_all()
+
+    def pred_draw_prob(lh_i, la_i, rho):
+        if lh_i < 1e-6:
+            lh_i = 1e-6
+        elif lh_i > 30.0:
+            lh_i = 30.0
+        if la_i < 1e-6:
+            la_i = 1e-6
+        elif la_i > 30.0:
+            la_i = 30.0
+        ph = [_exp(-lh_i)]
+        pa = [_exp(-la_i)]
+        for k in range(1, 11):
+            ph.append(ph[k - 1] * lh_i / k)
+            pa.append(pa[k - 1] * la_i / k)
+        t00 = max(1.0 - lh_i * la_i * rho, 1e-9)
+        t01 = max(1.0 + lh_i * rho, 1e-9)
+        t10 = max(1.0 + la_i * rho, 1e-9)
+        t11 = max(1.0 - rho, 1e-9)
+        b00 = ph[0] * pa[0]
+        b11 = ph[1] * pa[1]
+        diag = sum(ph[k] * pa[k] for k in range(11))
+        diag += b00 * (t00 - 1.0) + b11 * (t11 - 1.0)
+        total = sum(ph) * sum(pa)
+        total += (b00 * (t00 - 1.0) + ph[0] * pa[1] * (t01 - 1.0)
+                  + ph[1] * pa[0] * (t10 - 1.0) + b11 * (t11 - 1.0))
+        return diag / total if total > 0 else 0.0
+
     pred_pd = act_pd = 0.0
     for i in range(n):
-        P_i = score_matrix(lh[i], la[i], best_rho, 10)
-        pred_pd += sum(P_i[k][k] for k in range(11))
-        act_pd += 1.0 if hg[i] == ag[i] else 0.0
+        pred_pd += pred_draw_prob(lh[i], la[i], best_rho)
+        if hg[i] == ag[i]:
+            act_pd += 1.0
     draw_boost = 1.0
     if n >= 30 and pred_pd > 1e-12:
         shr = n / (n + 60.0)          # 小样本向 1 收缩
         draw_boost = round(max(1.0, min(DRAW_BOOST_MAX,
                                         1.0 + (act_pd / pred_pd - 1.0) * shr)), 4)
 
-    final_ll = loglik(*lam_all())
+    final_ll = 0.0
+    for i in range(n):
+        final_ll += w[i] * (hg[i] * zh[i] - lh[i])
+        final_ll += w[i] * (ag[i] * za[i] - la[i])
+
+    # --- 参数不确定性：Laplace 对角 Fisher 信息近似 ---
+    # 泊松对数似然对 log λ 线性参数 (mu, hadv, att, dfn) 的二阶导对角线
+    # 在 MAP 解处近似为 Σ w·λ（再加岭惩罚对应的先验精度 lam_reg），
+    # 参数协方差取对角逆 → se = 1/sqrt(info)。只用于把参数估计误差传播
+    # 成预测区间（见 prediction_interval），不改变点预测与各玩法概率。
+    info_att = [0.0] * T
+    info_def = [0.0] * T
+    info_mu = 0.0
+    info_h = 0.0
+    for i in range(n):
+        h = hi[i]
+        a = ai[i]
+        wi = w[i]
+        lhi = lh[i]
+        lai = la[i]
+        info_att[h] += wi * lhi        # t 主场进攻影响主队 λ
+        info_att[a] += wi * lai        # t 客场进攻影响客队 λ
+        info_def[h] += wi * lai        # t 主场防守影响客队 λ
+        info_def[a] += wi * lhi        # t 客场防守影响主队 λ
+        info_mu += wi * (lhi + lai)
+        info_h += wi * lhi
+
+    def _param_se(info):
+        v = info + lam_reg
+        return 1.0 / math.sqrt(v) if v > 1e-12 else 9.99
+
+    param_se = {
+        "mu": round(1.0 / math.sqrt(info_mu) if info_mu > 1e-12 else 0.25, 5),
+        "home_adv": round(1.0 / math.sqrt(info_h) if info_h > 1e-12 else 0.25, 5),
+        "attack": {teams[t]: round(_param_se(info_att[t]), 5) for t in rng_T},
+        "defense": {teams[t]: round(_param_se(info_def[t]), 5) for t in rng_T},
+    }
     model = {
         "model": "Dixon-Coles Poisson",
         "mu": mu,
@@ -657,22 +860,24 @@ def fit_model(matches, half_life_days=120.0, ridge=0.16,
         "half_life_days": half_life_days,
         "ridge": ridge,
         "n_matches": n,
-        "n_teams": len(teams),
+        "n_teams": T,
         "league_avg_goals": round(math.exp(mu) * 2.0, 4),
         "ref_date": ref.isoformat(),
-        "attack": {t: round(att[t], 5) for t in teams},
-        "defense": {t: round(dfn[t], 5) for t in teams},
+        "attack": {teams[t]: round(att[t], 5) for t in rng_T},
+        "defense": {teams[t]: round(dfn[t], 5) for t in rng_T},
+        # Laplace 对角 Fisher 信息近似的参数标准误（预测区间用）
+        "param_se": param_se,
         # 正 = 该队主场相对更强 / 主场防守更好（样本够才有）
-        "attack_split": {t: round(aat[t], 5) for t in teams} if use_split else {},
-        "defense_split": {t: round(-adf[t], 5) for t in teams} if use_split else {},
+        "attack_split": {teams[t]: round(aat[t], 5) for t in rng_T} if use_split else {},
+        "defense_split": {teams[t]: round(-adf[t], 5) for t in rng_T} if use_split else {},
         "home_away_split": use_split,
         # 近期状态（正 = 最近状态好于平时；中立场也生效）
         "form_half_life": float(form_half_life) if use_form else 0,
         "form_ridge": float(form_ridge) if use_form else 0,
-        "form_attack": {t: round(fatt[t], 5) for t in teams} if use_form else {},
-        "form_defense": {t: round(fdfn[t], 5) for t in teams} if use_form else {},
+        "form_attack": {teams[t]: round(fatt[t], 5) for t in rng_T} if use_form else {},
+        "form_defense": {teams[t]: round(fdfn[t], 5) for t in rng_T} if use_form else {},
         "games_per_team": round(games_per_team, 1),
-        "games": {t: len(home_idx[t]) + len(away_idx[t]) for t in teams},
+        "games": {teams[t]: len(home_idx[t]) + len(away_idx[t]) for t in rng_T},
         "loglik": round(final_ll, 3),
         "fitted_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
     }
@@ -893,6 +1098,148 @@ def draw_calibrate(P, k=1.0):
     Q = [[P[i][j] * (k if i == j else 1.0) for j in range(n)] for i in range(n)]
     s = sum(sum(row) for row in Q)
     return [[v / s for v in row] for row in Q]
+
+
+def _quantile(sorted_vals, q):
+    """线性插值分位数（输入必须已升序）。"""
+    if not sorted_vals:
+        return 0.0
+    if len(sorted_vals) == 1:
+        return float(sorted_vals[0])
+    pos = max(0.0, min(1.0, float(q))) * (len(sorted_vals) - 1)
+    lo = int(math.floor(pos))
+    hi = min(lo + 1, len(sorted_vals) - 1)
+    frac = pos - lo
+    return sorted_vals[lo] * (1.0 - frac) + sorted_vals[hi] * frac
+
+
+def _dist_summary(vals, lo_q=0.05, hi_q=0.95):
+    """把一组蒙特卡洛样本汇总成均值/标准差/分位区间。"""
+    s = sorted(float(v) for v in vals)
+    n = len(s)
+    if not n:
+        return {"mean": 0.0, "sd": 0.0, "low": 0.0, "p10": 0.0, "p50": 0.0,
+                "p90": 0.0, "high": 0.0}
+    mean = sum(s) / n
+    var = sum((v - mean) ** 2 for v in s) / n
+    return {
+        "mean": round(mean, 5),
+        "sd": round(math.sqrt(max(var, 0.0)), 5),
+        "low": round(_quantile(s, lo_q), 5),
+        "p10": round(_quantile(s, 0.10), 5),
+        "p50": round(_quantile(s, 0.50), 5),
+        "p90": round(_quantile(s, 0.90), 5),
+        "high": round(_quantile(s, hi_q), 5),
+    }
+
+
+def prediction_interval(model, home, away, neutral=False, home_adj=1.0, away_adj=1.0,
+                        league_ratio=1.0, samples=160, confidence=0.90,
+                        seed=20261223, max_goals=10):
+    """预测不确定性区间：Laplace 对角 Fisher 信息 + 蒙特卡洛传播。
+
+    口径与 analyze 保持一致：先用 expected_goals 算出基础 λ，再乘赛前修正系数
+    （home_adj = 主队进球系数 × 客队失球系数 × 单场修正，away_adj 同理）与
+    联赛强度比（主队 ×ratio，客队 ÷ratio），并做 [0.05, 8.0] 限幅。
+
+    每次抽样从参数后验近似 N(θ, se²) 抽：全局 mu（双方共享）、主场优势 hadv
+    （仅非中立场主队）、两队各自的进攻/防守参数；把扰动以 exp(Δlog λ) 传播到
+    双方 λ 后重新生成比分矩阵（含 rho 与平局校准），统计胜平负 / 大 2.5 球 /
+    双方进球 / λ 的分布。返回每个指标 low/p10/p50/p90/high（low/high 按
+    confidence 对应分位，默认 90% 区间 = p05~p95）及 method / samples / note。
+
+    区间只反映模型参数估计的不确定性（数据样本与时间权重决定），不包含
+    单场偶然性与伤停、红牌等模型外信息。缺少 param_se 的旧模型自动用兜底 SE。
+    """
+    teams_att = model.get("attack") or {}
+    if home not in teams_att or away not in teams_att:
+        miss = [t for t in (home, away) if t not in teams_att]
+        raise KeyError(f"模型里没有这些球队：{miss}")
+    n_samples = max(20, min(int(samples), 2000))
+    conf = max(0.5, min(0.99, float(confidence)))
+    ratio = float(league_ratio) if league_ratio and league_ratio > 0 else 1.0
+
+    lh0, la0 = expected_goals(model, home, away, neutral, home_adj, away_adj)
+    if ratio != 1.0:
+        lh0, la0 = lh0 * ratio, la0 / ratio
+    lh0 = max(0.05, min(float(lh0), 8.0))
+    la0 = max(0.05, min(float(la0), 8.0))
+
+    ps = model.get("param_se") or {}
+    se_mu = max(float(ps.get("mu") or 0.05), 1e-4)
+    se_home = max(float(ps.get("home_adv") or 0.05), 1e-4)
+    se_att = ps.get("attack") or {}
+    se_def = ps.get("defense") or {}
+
+    def _team_se(d, team):
+        try:
+            return max(float(d.get(team, 0.15)), 1e-4)
+        except (TypeError, ValueError):
+            return 0.15
+
+    rho = float(model.get("rho", 0.0))
+    boost = float(model.get("draw_boost", 1.0))
+    rng = random.Random(int(seed))
+    lh_vals, la_vals, tot_vals = [], [], []
+    h_vals, d_vals, a_vals = [], [], []
+    over_vals, btts_vals = [], []
+    n = max_goals + 1
+    for _ in range(n_samples):
+        z_mu = rng.gauss(0.0, se_mu)
+        z_home = 0.0 if neutral else rng.gauss(0.0, se_home)
+        z_lh = (z_mu + z_home
+                + rng.gauss(0.0, _team_se(se_att, home))
+                + rng.gauss(0.0, _team_se(se_def, away)))
+        z_la = (z_mu
+                + rng.gauss(0.0, _team_se(se_att, away))
+                + rng.gauss(0.0, _team_se(se_def, home)))
+        lh = max(0.05, min(lh0 * math.exp(z_lh), 8.0))
+        la = max(0.05, min(la0 * math.exp(z_la), 8.0))
+        P = draw_calibrate(score_matrix(lh, la, rho, max_goals), boost)
+        ph = pd = over = btts = 0.0
+        for i in range(n):
+            row = P[i]
+            for j in range(n):
+                p = row[j]
+                if i > j:
+                    ph += p
+                elif i == j:
+                    pd += p
+                if i + j >= 3:
+                    over += p
+                if i > 0 and j > 0:
+                    btts += p
+        pa = max(0.0, 1.0 - ph - pd)
+        lh_vals.append(lh)
+        la_vals.append(la)
+        tot_vals.append(lh + la)
+        h_vals.append(ph)
+        d_vals.append(pd)
+        a_vals.append(pa)
+        over_vals.append(over)
+        btts_vals.append(btts)
+
+    lo_q = (1.0 - conf) / 2.0
+    hi_q = 1.0 - lo_q
+    summary = lambda vals: _dist_summary(vals, lo_q, hi_q)
+    return {
+        "method": "laplace-monte-carlo",
+        "confidence": round(conf, 3),
+        "quantiles": {"low": round(lo_q, 3), "high": round(hi_q, 3)},
+        "samples": n_samples,
+        "seed": int(seed),
+        "basis": {"lambdaHome": round(lh0, 4), "lambdaAway": round(la0, 4),
+                  "leagueRatio": round(ratio, 4), "neutral": bool(neutral)},
+        "lambdas": {"home": summary(lh_vals), "away": summary(la_vals),
+                    "total": summary(tot_vals)},
+        "outcomes": {"home": summary(h_vals), "draw": summary(d_vals),
+                     "away": summary(a_vals)},
+        "over25": summary(over_vals),
+        "btts": summary(btts_vals),
+        "note": ("90% 预测区间 = 参数不确定性（加权 MAP 的 Laplace 对角 Fisher 信息近似）"
+                 "经蒙特卡洛传播到概率与 λ；只反映数据估计误差，不含单场偶然性、"
+                 "伤停或红牌等模型外信息。"),
+    }
 
 
 def fair_line(P):

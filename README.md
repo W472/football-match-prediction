@@ -17,14 +17,19 @@
 - `team_logos.py` —— 队徽解析：中文队名 → FotMob 队徽 id，服务启动后后台增量补全（线程池并发、失败冷却 10 分钟），结果缓存到 `数据/队徽.json`（零依赖）
 - `market_experts.py` —— 市场专家层：每个竞彩玩法一个独立校准模型，逐市场验证决定启用或回退矩阵（零依赖）
 - `ai_layer.py` —— AI 融合层：每个玩法一个纯标准库小型神经网络（MLP），叠在矩阵 / 专家概率之上，验证集有增益才启用（零依赖）
-- `llm_agent.py` —— 大模型客户端与 Agent 循环：OpenAI 兼容 `/chat/completions`（DeepSeek / 通义千问 DashScope 兼容模式 / OpenAI / Kimi / 本地 Ollama / 自定义），多步 function calling 工具循环、中文错误提示、配置管理（纯标准库 urllib，零依赖）
-- `agent_tools.py` —— Agent 工具集：把本地模型能力封装成 11 个供大模型调用的工具（比赛建模、球队档案、球队对比、赛前情报、搜索球队、对阵表、积分榜、球员榜、联赛配置、数据概览、知识库检索）
-- `knowledge_base.py` —— 本地知识库与 RAG 检索（纯标准库）：读取 `知识库/` 下的 Markdown 文档，按标题层级分节切块，CJK bigram + 英文数字分词、BM25 + 标题 / 小节加权 + 领域同义词扩展，索引持久化到 `数据/RAG索引.json`（签名变化自动重建）；提供文档增删改、回收站与命令行工具
-- `agent_graph.py` —— AI 编排层：LangGraph `StateGraph` 工作流（`retrieve → agent[→ review]`），内置标准库顺序流程回退；组装 RAG 上下文、统一 NDJSON 事件协议；`python agent_graph.py` 可打印当前能力栈
-- `autogen_agents.py` —— AutoGen 审校智能体适配层：调用 AgentChat `AssistantAgent` 核对草稿与工具证据 / 知识库口径，输出修订后的最终回答；依赖缺失或失败时原样返回草稿不阻塞主流程
-- `requirements.txt` —— 可选依赖清单（LangGraph / AutoGen / openai / tiktoken），不装也能跑核心功能
-- `知识库/` —— 本地知识库文档目录（Markdown）：6 篇种子文档（模型与概率口径、联赛强度、市场专家与 AI 融合层、赛前情报与数据操作、AI 编排与 RAG、FAQ）+ 只读 `README.md`
-- `tests/` —— 标准库 `unittest` 单元测试（知识库 / RAG / 编排 / AutoGen 适配 / Web API mock）
+- `model_ops.py` —— 模型评测与治理（纯标准库）：评测指标（命中率 / 对数损失 / Brier / ECE / 可靠度 / 月度稳定性）、Bootstrap 95% 置信区间、Diebold-Mariano 显著性检验、数据指纹、模型版本注册中心（Champion 切换）与数据 / 性能 / 校准漂移监控
+- `llm_agent.py` —— 大模型客户端与 Agent 循环：OpenAI 兼容 `/chat/completions`（DeepSeek / 通义千问 DashScope 兼容模式 / OpenAI / Kimi / 本地 Ollama / 自定义），结构化系统提示词、多步 function calling 工具循环（同一步多个独立工具并行执行）、中文错误提示、配置管理（纯标准库 urllib，零依赖）
+- `agent_tools.py` —— Agent 工具集：把本地模型能力封装成 15 个供大模型调用的工具（比赛建模、球队档案、球队对比、赛前情报、搜索球队、对阵表、积分榜、球员榜、联赛配置、数据概览、模型回测评估、知识库检索、模型统计评测、模型漂移监控、AI 术语解释）
+- `knowledge_base.py` —— 本地知识库与 RAG 检索（纯标准库）：读取 `知识库/` 下的 Markdown 文档，按标题层级分节切块，CJK bigram + 英文数字分词（过滤问句停用词），倒排候选召回 + BM25 基础分 + 标题 / 小节字段加权 + 短语与同义词加分，索引持久化到 `数据/RAG索引.json`（索引版本 2，签名或版本变化自动重建）；提供文档增删改、回收站与命令行工具
+- `agent_graph.py` —— AI 编排层：意图规划（`plan`）+ LangGraph `StateGraph` 工作流（`plan → retrieve → agent[→ review]`）+ 回答质量自检，内置标准库顺序流程回退；retrieve 节点经 `langchain_bridge.retrieve_context`（LangChain Runnable）组装 RAG 上下文、统一 NDJSON 事件协议；`python agent_graph.py` 可打印当前能力栈
+- `autogen_agents.py` —— AutoGen 审校智能体适配层：调用 AgentChat `AssistantAgent` 结合本轮分析计划核对草稿与工具证据 / 知识库口径，输出修订后的最终回答；依赖缺失或失败时原样返回草稿不阻塞主流程
+- `prompt_templates.py` —— 提示词模板工程（纯标准库）：集中管理 10 个提示词模板 / 5 个分类（Agent 编排、RAG 检索、审校智能体、多模态、AI 术语解释），支持 `{变量}` 安全渲染（`{{`/`}}` 转义、未知变量保留、strict 缺变量报错）、Token 估算、分类浏览与搜索；Agent 系统提示词、分析计划、RAG 引用规范、AutoGen 审校、视觉转述、术语解释与 LangChain 问答模板均由它渲染
+- `langchain_bridge.py` —— LangChain 桥接层（可选依赖 `langchain-core`，缺失自动降级）：`FootballKBRetriever(BaseRetriever)` 把本地 BM25F 检索适配为 LangChain Retriever，`RunnableLambda` 包装知识库上下文构建，`rag_qa` 用 LCEL 将 `ChatPromptTemplate | RunnableLambda(LLM) | StrOutputParser` 组成检索问答链
+- `multimodal.py` —— 多模态图片理解（可选依赖 Pillow 做压缩）：校验 data URL 格式 / 数量 / 大小 / 文件魔数，按需缩放压缩，调用视觉模型（`vision_model`，留空复用主模型）按模板转述图片内容，广播 `vision_start / vision_end` 事件并把转述注入用户消息
+- `ai_glossary.py` —— AI 术语库（零依赖可离线）：57 个 AI 术语 / 8 个分类（提示词工程、大模型基础、RAG 与检索、Agent 与智能体、LangChain 生态、多模态、训练与微调、评测与工程化），每条含中英文名、别名、定义、说明、本系统应用与相关术语；支持搜索、精确 / 模糊解释，供 `explain_ai_term` 工具、`/api/ai/glossary` 与「AI 能力栈」页面使用
+- `requirements.txt` —— 可选依赖清单（LangGraph / AutoGen / openai / tiktoken / langchain-core，Pillow 为图片压缩可选），不装也能跑核心功能
+- `知识库/` —— 本地知识库文档目录（Markdown）：8 篇种子文档（模型与概率口径、联赛强度、市场专家与 AI 融合层、赛前情报与数据操作、AI 编排与 RAG、FAQ、模型评测与运维、AI 名词解释与术语表）+ 只读 `README.md`
+- `tests/` —— 标准库 `unittest` 单元测试（知识库 / RAG / 编排 / AutoGen 适配 / 提示词模板 / LangChain 桥接 / 多模态 / AI 术语库 / Web API mock / 模型不确定性 / 评测与治理）
 - `示例数据.csv` —— 240 场模拟数据，只为让你先把流程跑通，**正式用前换成真实比分**
 - `评分示例.csv` —— 命令行 `--ratings` 用的主观评分模板（网页版已不提供该入口）
 - `web_server.py` —— 网页版后端（仍是纯标准库，零依赖）
@@ -35,11 +40,12 @@
 - `数据/市场专家.json` —— 市场专家参数（每个玩法一组校准系数 + 验证指标），点「训练市场专家」生成
 - `数据/市场专家-样本.json` —— 专家训练用的时间前向样本缓存，数据或参数变了自动重算
 - `数据/AI层.json` —— AI 融合层参数（启用玩法的网络权重与融合权重 + 各玩法的验证指标），与专家同一次训练生成
+- `数据/模型注册表.json` —— 模型版本注册中心（版本快照 / 超参 / 评测指标 / 显著性 / 数据指纹 / Champion 标记），在「模型评测」页登记或切换，只存本机、已写入 `.gitignore`
 - `数据/情报缓存/` —— 赛前情报的落盘缓存（球队名单 / 赛程 / 事件 6 小时、比赛摘要 2 小时、队名搜索映射 7 天，自动保留最近 600 个文件），重启服务不丢；实时抓取失败时自动回退最近的整份情报并标注缓存时间
 - `数据/对阵表.json` —— 首页「录入对阵」的对阵表，独立于比分数据库，可随时增删
 - `数据/球员数据.json` —— 球员榜数据（8 个联赛 × 进球 / 助攻 / 评分各前 15 名），每天 00:05 自动重抓
 - `数据/队徽.json` —— 队徽缓存（中文队名 → FotMob 数字 id），已覆盖数据库全部球队；新队伍加入后首次刷新页面时后台自动补全
-- `数据/大模型配置.json` —— AI 助手的大模型配置（预设 / API 地址 / 模型 / API Key / 温度 / 最大步数 / 编排引擎 / RAG 开关 / 系统提示词），在页面上保存时生成；只存本机、已写入 `.gitignore`，接口只返回掩码不返回明文
+- `数据/大模型配置.json` —— AI 助手的大模型配置（预设 / API 地址 / 模型 / API Key / 温度 / 最大步数 / 编排引擎 / RAG 开关 / 视觉模型 / 多模态图片开关 / 系统提示词），在页面上保存时生成；只存本机、已写入 `.gitignore`，接口只返回掩码不返回明文
 - `数据/RAG索引.json` —— 知识库 RAG 索引缓存（倒排表 + 分节文本 + 文档签名），首次检索或点「重建索引」时自动生成，已写入 `.gitignore`；删除后会自动重建
 
 ## 图形界面（推荐）
@@ -48,7 +54,7 @@
 python web_server.py
 ```
 
-会自动打开 `http://127.0.0.1:8765`，默认落在「首页」：大卡片直接搜球队对阵，下面依次是自己录入的未来两日对阵（整行大字，看得清）、录入对阵、联赛积分榜预览和球员数据排行预览。顶部标签可切到「比赛分析」：左边选数据源、选对阵、拖滑块，右边实时出结果——竞彩胜平负、竞彩让球胜平负（整数让球）、竞彩比分、竞彩总进球数、竞彩半全场、比分概率热力图、模型实力榜；另有「联赛排名」（按真实比分统计的积分榜）、「球员榜」、「模型回测」、「AI 助手」（LangGraph 编排 + AutoGen 审校 + RAG 知识库 + 11 个本地工具，可解读当前对阵、查积分榜 / 球员榜 / 对阵表 / 赛前情报等）和「知识库」（本地 Markdown 文档管理与 BM25 检索测试）等标签页。
+会自动打开 `http://127.0.0.1:8765`，默认落在「首页」：大卡片直接搜球队对阵，下面依次是自己录入的未来两日对阵（整行大字，看得清）、录入对阵、联赛积分榜预览和球员数据排行预览。顶部标签可切到「比赛分析」：左边选数据源、选对阵、拖滑块，右边实时出结果——竞彩胜平负（附 90% 预测区间：主胜 / 平局 / 客胜 / λ 总进球 / 大 2.5 / BTTS 由参数标准误蒙特卡洛传播得到的区间）、竞彩让球胜平负（整数让球）、竞彩比分、竞彩总进球数、竞彩半全场、比分概率热力图、模型实力榜；另有「联赛排名」（按真实比分统计的积分榜）、「球员榜」、「模型评测」（模型卡 / 统计评测 / 漂移监控 / 模型版本注册中心 + 逐场明细回测）、「AI 助手」（意图规划 + LangGraph 编排 + AutoGen 审校 + RAG 知识库 + LangChain LCEL / Retriever + 提示词模板工程 + 多模态图片理解 + 质量自检 + 15 个本地工具（含 AI 术语解释），可解读当前对阵、查积分榜 / 球员榜 / 对阵表 / 赛前情报 / 模型回测表现 / 统计显著性与漂移状态、解释 AI 名词、分析上传截图等）、「知识库」（本地 Markdown 文档管理与 BM25F 检索测试）和「AI 能力栈」（提示词模板浏览与变量预览、57 术语库搜索、LangChain LCEL 检索问答演示、能力栈状态总览）等标签页。
 
 - 换端口：`python web_server.py 9000`；不想自动开浏览器：`python web_server.py --no-open`
 - 所有比分只有一个去处：`数据/球队数据库.csv`。第一次启动会把 `数据/` 里以前的比分文件自动合并进去（去重、补半场，旧文件移进 `数据/回收站` 留底），之后添加球队、补录、记赛果、导入 CSV 全部写这一个文件，下拉框里不会再冒出新的数据源
@@ -146,19 +152,19 @@ python web_server.py
 - 中文队名走 `数据/队名对照.json`（可直接带 ESPN 球队 id 固定锁定）；缺映射或 ESPN 搜不到时卡片会提示「绑定 XX 的英文名」，填入英文名（如 Manchester City）点绑定即写入对照文件，不会写错
 - 情报只是参考输入：估算档（金色标签）的信息量弱于正式阵容，评分又是按赛季数据估算的；应用前先看「临场阵容有变」提醒，结合人工判断微调
 
-### AI 助手（LangGraph / AutoGen / RAG）
+### AI 助手（提示词 / RAG / LangChain / Agent / 多模态）
 
-顶部「AI 助手」标签页把 OpenAI 兼容大模型的 function calling 接入本地数据和模型：大模型不凭空编数字，而是先检索本地知识库（RAG）、调用 11 个本地工具拿真实结果，再给出带来源标注的中文解读。编排层可选 LangGraph 工作流与 AutoGen 审校智能体（可选依赖，见 `requirements.txt`；未安装时自动回退纯标准库顺序流程，RAG 与工具循环不缺失）。分析页对阵卡底部也有「AI 解读本场」入口，一键把当前对阵发给助手。
+顶部「AI 助手」标签页把 OpenAI 兼容大模型的 function calling 接入本地数据和模型：大模型不凭空编数字，而是先做意图规划、检索本地知识库（RAG，经 LangChain Retriever / Runnable）、并行调用 15 个本地工具拿真实结果（含 `explain_ai_term` 解释 AI 名词），支持上传比赛截图 / 图片由视觉模型转述（多模态），必要时经 AutoGen 审校与回答质量自检，再给出带来源标注的中文解读。提示词统一由 `prompt_templates.py` 管理，编排层可选 LangGraph 工作流与 AutoGen 审校智能体（可选依赖，见 `requirements.txt`；未安装时自动回退纯标准库顺序流程，RAG、工具循环与提示词模板不缺失）。分析页对阵卡底部也有「AI 解读本场」入口，一键把当前对阵发给助手。
 
-**配置模型**（三选一，核心不需要第三方库；启用 LangGraph / AutoGen 编排时另装可选依赖）：
+**配置模型**（三选一，核心不需要第三方库；启用 LangGraph / AutoGen / LangChain 与图片压缩时另装可选依赖）：
 
-1. 页面配置：AI 助手页右上角「模型配置」→ 选预设（DeepSeek / 通义千问 DashScope 兼容模式 / OpenAI / Kimi / 本地 Ollama / 自定义）→ 填 API Key →「测试连接」→「保存配置」。同一面板可选「编排引擎」（自动 / LangGraph / LangGraph + AutoGen / 经典循环）与是否启用 RAG 知识库。配置写入 `数据/大模型配置.json`（已在 `.gitignore`），接口只返回 Key 的掩码；Key 留空保存不会覆盖旧 Key，也可点「清除已存 Key」
+1. 页面配置：AI 助手页右上角「模型配置」→ 选预设（DeepSeek / 通义千问 DashScope 兼容模式 / OpenAI / Kimi / 本地 Ollama / 自定义）→ 填 API Key →「测试连接」→「保存配置」。同一面板可选「编排引擎」（自动 / LangGraph / LangGraph + AutoGen / 经典循环）、是否启用 RAG 知识库、视觉模型（留空复用主模型）与多模态图片理解开关。配置写入 `数据/大模型配置.json`（已在 `.gitignore`），接口只返回 Key 的掩码；Key 留空保存不会覆盖旧 Key，也可点「清除已存 Key」
 2. 环境变量（优先级高于页面配置）：`FOOTDAD_LLM_BASE_URL` / `FOOTDAD_LLM_API_KEY` / `FOOTDAD_LLM_MODEL`（也兼容 `OPENAI_BASE_URL` / `OPENAI_API_KEY`）
 3. 本地 Ollama：预设选「Ollama（本地）」（`http://127.0.0.1:11434/v1`，模型如 `qwen2.5:7b`），本机地址可以不填 Key
 
 只要接口兼容 OpenAI 的 `/chat/completions`（带 `tools` 工具调用），任何服务地址都可以用。
 
-可选依赖安装（仅启用 LangGraph / AutoGen 时需要）：
+可选依赖安装（启用 LangGraph / AutoGen / LangChain 桥接与图片压缩时需要，缺任一依赖都会自动降级）：
 
 ```
 python -m pip install -r requirements.txt
@@ -168,25 +174,35 @@ python -m pip install -r requirements.txt
 
 - 引擎（配置项 `engine`，也可在单次请求里传 `engine` 覆盖）：
   - `auto`（默认）：装了 LangGraph 就走 LangGraph `StateGraph`，否则回退标准库顺序流程
-  - `langgraph`：RAG 检索 → Agent 工具循环；缺依赖时报明确错误
-  - `autogen`：RAG 检索 → Agent 工具循环 → AutoGen 审校智能体（`autogen_agents.py`，AgentChat `AssistantAgent` 核对草稿与工具证据 / 知识库口径后输出修订版；审校失败时自动用原草稿不阻塞）
-  - `builtin`：标准库顺序流程（RAG 仍可用）
-- LangGraph 状态 `ChatState` 节点：`retrieve`（调用 `knowledge_base.build_context` 按最近用户问题检索知识库并注入系统提示词）→ `agent`（复用 `llm_agent.run_agent` 多步工具循环）→ `review`（可选 AutoGen 审校）；事件发射器 / 工具注册表通过闭包绑定，不塞进可序列化状态
-- 流式事件协议（NDJSON）兼容扩展：保留 `llm_start / tool_start / tool_end / final / error`，新增 `workflow_start / rag_start / rag_end / review_start / review_end`；`final` 额外带 `engine / workflow / rag / review` 字段（RAG 命中与引用标题、审校是否成功 / 是否修订 / 耗时）
-- 页面实时展示当前阶段（编排节点 → 知识库检索命中条数与耗时 → 模型思考 → 工具调用 → AutoGen 审校），回答下方显示「知识库参考」引用芯片和引擎 / RAG / 审校元信息
-- `python agent_graph.py` 打印当前能力栈（LangGraph / AutoGen / RAG 是否就绪及版本）
+  - `langgraph`：意图规划 → RAG 检索 → Agent 工具循环（并行工具）；缺依赖时报明确错误
+  - `autogen`：意图规划 → RAG 检索 → Agent 工具循环 → AutoGen 审校智能体（`autogen_agents.py`，AgentChat `AssistantAgent` 结合本轮分析计划、工具证据与知识库口径核对草稿后输出修订版；审校失败时自动用原草稿不阻塞）
+  - `builtin`：标准库顺序流程（同样含意图规划、RAG、并行工具与质量自检）
+- 意图规划：`build_plan(query, context)` 用轻量规则（关键词 / 正则 + 页面对阵上下文）识别 13 类意图（含「模型统计评测」「模型漂移监控」「AI 名词解释」）与通用问答兜底（共 14 个意图），并给出分析步骤、推荐工具与是否启用 RAG；计划结果注入系统提示词与 AutoGen 审校关注点
+- LangGraph 状态 `ChatState` 节点：`plan`（意图规划）→ `retrieve`（经 `langchain_bridge.retrieve_context`，用 LangChain `RunnableLambda` 包装 `knowledge_base.build_context`，按最近用户问题检索知识库并注入系统提示词）→ `agent`（复用 `llm_agent.run_agent` 多步工具循环）→ `review`（可选 AutoGen 审校）→ `quality`（回答质量自检：检查工具依据 / 引用 / 风险提示，只提示不改写）；事件发射器 / 工具注册表通过闭包绑定，不塞进可序列化状态
+- 流式事件协议（NDJSON）兼容扩展：保留 `llm_start / tool_start / tool_end / final / error`，新增 `workflow_start / plan / vision_start / vision_end / rag_start / rag_end / review_start / review_end / quality`；`workflow_start` 带 `plan / intent`，`final` 额外带 `engine / workflow / rag / review / plan / intent / quality` 字段（RAG 命中与引用标题、审校是否成功 / 是否修订 / 耗时、质量自检分数与提示；上传图片时先发 `vision_start / vision_end` 展示视觉转述进度）
+- 页面实时展示当前阶段（意图规划 → 编排节点 → 知识库检索命中条数与耗时 → 模型思考 → 工具调用 → AutoGen 审校），回答下方显示意图标签、质量自检分数与提示、「知识库参考」引用芯片和引擎 / RAG / 审校元信息
+- `python agent_graph.py` 打印当前能力栈（LangGraph / AutoGen / RAG / LangChain 是否就绪及版本、提示词模板数、术语库总数、多模态与工具 / 意图数）
+
+**提示词模板 / LangChain / 多模态 / AI 术语库**：
+
+- 提示词模板工程（`prompt_templates.py`）：集中管理 10 个模板 / 5 分类（Agent 编排、RAG 检索、审校智能体、多模态、AI 术语解释），模板带 id / 版本 / 分类 / 变量 / 示例值 / 标签；`{变量}` 安全渲染（`{{`/`}}` 转义、未知变量保留、strict 缺失报错）与 Token 估算；Agent 系统提示词（`agent_system` v4）、分析计划、RAG 引用规范、AutoGen 审校、视觉转述、术语解释与 LangChain 问答模板均由它渲染；「AI 能力栈」页可浏览、改变量并实时渲染预览
+- LangChain 桥接（`langchain_bridge.py`，可选依赖 `langchain-core`）：`FootballKBRetriever(BaseRetriever)` 把本地 BM25F 检索封装为 LangChain Retriever；`retrieve_context` 用 `RunnableLambda` 包装知识库上下文构建，`agent_graph` 的 retrieve 节点真实调用它；`rag_qa` 用 LCEL 组合 `ChatPromptTemplate.from_template(rag_qa 模板) | RunnableLambda(llm_agent.chat_completion) | StrOutputParser()`，对应 `POST /api/ai/langchain/rag` 与「AI 能力栈」页的检索问答演示；`langchain-core` 缺失时自动降级为标准库实现并在能力栈标出
+- 多模态图片理解（`multimodal.py`）：AI 助手输入框「＋ 图片」可上传最多 4 张 PNG / JPEG / WEBP / GIF（单张 ≤ 4MB，前端先按最长边 1280 压缩）；后端校验 data URL、Base64 与文件魔数，可选依赖 Pillow 对过大图片缩放转 JPEG；用 OpenAI 兼容 `image_url` 多模态消息调用配置的视觉模型（`vision_model` 留空复用主模型，`vision_enabled` 可关闭，temperature 0.2、`max_tokens` ≤ 900），按 `vision_system / vision_caption` 模板转述图片后经 `vision_injection` 模板注入用户消息；流式返回 `vision_start / vision_end`，单张失败不阻塞其余图片
+- AI 术语库（`ai_glossary.py`）：内置 57 个术语 / 8 分类（提示词工程、大模型基础、RAG 与检索、Agent 与智能体、LangChain 生态、多模态、训练与微调、评测与工程化），每条含中英文名、别名、定义、详细说明、本系统应用与相关术语；Agent 第 15 个工具 `explain_ai_term` 与 `/api/ai/glossary` 支持精确 / 模糊解释（自动归一「什么是 / 解释一下」等疑问前后缀）；「AI 能力栈」页可分类浏览、搜索与查看详情；知识库文档「08-AI名词解释与术语表」同步收录
 
 **Agent 工作方式**：
 
 - 最多 6 步工具循环（可在配置里 1~12 调）；每步由模型自行决定是否调工具 / 调哪个；使用标准 function calling（`tool_choice: "auto"`）
-- 11 个本地工具：`analyze_match`（比赛建模分析：胜平负 / 比分 / 总进球 / 让球 / 半全场 / 推理因素 / 近期状态 / 交锋）、`get_team`（球队档案）、`compare_teams`（球队对比）、`get_match_intel`（ESPN 赛前情报，耗时 2~30 秒）、`search_teams`（按名字搜球队，队名不确定时模型会先搜再取数）、`list_fixtures`（对阵表）、`get_standings`（联赛积分榜）、`get_player_stats`（球员榜）、`get_leagues`（联赛配置）、`get_data_overview`（数据概览，含知识库状态）、`search_knowledge_base`（检索本地知识库，返回片段与 `[来源: 文档标题]` 引用）
-- 知识库注入：每轮对话开始前自动对最近用户问题做 RAG 检索（最多 4 条、约 3000 字上下文），要求模型以 `[来源: 文档标题]` 标注引用，且实时数据（比分 / 概率 / 积分 / 伤停）仍必须以本地工具为准；知识库内容不替代模型计算
+- 同一步多个独立工具并行执行：先广播全部 `tool_start`，对相同（工具名, 参数）去重后用线程池最多 4 并发执行，再按模型返回顺序回填工具轨迹与消息，多工具查询明显更快；单个工具报错或参数非法只影响该工具自身结果
+- 15 个本地工具：`analyze_match`（比赛建模分析：胜平负 / 比分 / 总进球 / 让球 / 半全场 / 推理因素 / 近期状态 / 交锋）、`get_team`（球队档案）、`compare_teams`（球队对比）、`get_match_intel`（ESPN 赛前情报，耗时 2~30 秒）、`search_teams`（按名字搜球队，队名不确定时模型会先搜再取数）、`list_fixtures`（对阵表）、`get_standings`（联赛积分榜）、`get_player_stats`（球员榜）、`get_leagues`（联赛配置）、`get_data_overview`（数据概览，含知识库状态）、`get_model_performance`（模型历史滚动回测评估：命中率 / 对数损失 / 校准分桶，结果缓存 10 分钟）、`get_model_benchmark`（模型统计评测：自动取最早可行起点、默认 150 场时间前向留出，返回命中率 / 对数损失 / Brier / ECE / 可靠度 / 月度稳定性、Bootstrap 95% 置信区间与 Diebold-Mariano 显著性检验，缓存 10 分钟）、`get_model_drift`（模型漂移监控：数据时效、数据指纹、分布偏移、性能漂移与校准偏差，输出 warn / critical 告警）、`search_knowledge_base`（检索本地知识库，返回片段与 `[来源: 文档标题]` 引用）、`explain_ai_term`（查询 AI 术语库，按术语名 / 别名 / 关键词 / 分类返回结构化解释：定义、详细说明、在本系统中的应用与相关术语）
+- 知识库注入：每轮对话开始前自动对最近用户问题做 RAG 检索（最多 4 条、约 3000 字上下文，以 `[知识库资料 n]` 编号），要求模型以 `[来源: 文档标题]` 标注引用，且实时数据（比分 / 概率 / 积分 / 伤停 / 回测指标）仍必须以本地工具为准；知识库内容不替代模型计算
+- 质量自检：回答后检查空回答、数据类意图未调工具 / 工具失败、知识类意图缺引用、比赛解读缺风险提示、工具截断与审校失败等，结果以 `quality` 事件与 `final.quality` 返回并在页面提示（不改写回答）
 - 队名有误不会静默回退：工具先校验队名，找不到时返回候选名让模型用 `search_teams` 纠正；工具报错以 `{"error": ...}` 交回模型，不会中断对话
 - 步数用尽会追加一次「不带工具」的强制总结；单个工具结果超过 14000 字符自动截断
-- 流式过程：`POST /api/ai/chat` 返回 NDJSON 流，页面实时显示「编排工作流 → 检索知识库 → 思考中 · 第 N 步 → 调用工具 → AutoGen 审校」与每一步工具名称、参数、耗时、结果预览；点「停止」可中断等待（前端 abort）
+- 流式过程：`POST /api/ai/chat` 返回 NDJSON 流，页面实时显示「编排工作流 → 分析计划 → 检索知识库 → 思考中 · 第 N 步 → 调用工具 → AutoGen 审校 → 质量自检」与每一步工具名称、参数、耗时、结果预览；点「停止」可中断等待（前端 abort）
 - 对话历史只保存在浏览器 localStorage（最近 30 条），「清空对话」可随时清除；回答按受限 Markdown 渲染（标题 / 列表 / 表格 / 代码 / 加粗 / 链接，全部先转义，不会注入模型输出里的原始 HTML）
 
-**接口**：`GET /api/ai/config`（配置视图 + 能力栈 `stack`，Key 只给掩码）、`POST /api/ai/config`（保存配置，Key 留空保留旧值 / `clear_key` 清空）、`GET /api/ai/status`（LangGraph / AutoGen / RAG 能力栈）、`POST /api/ai/test`（用表单当前值做一次最小请求测连接，不落盘）、`POST /api/ai/chat`（`messages` + 可选 `context` / `engine`；默认 NDJSON 流式，`stream:false` 返回同步 JSON，结果附带 `engine / workflow / rag / review`）
+**接口**：`GET /api/ai/config`（配置视图 + 能力栈 `stack`，Key 只给掩码）、`POST /api/ai/config`（保存配置，Key 留空保留旧值 / `clear_key` 清空）、`GET /api/ai/status`（LangGraph / AutoGen / RAG / LangChain / 多模态 / 提示词模板 / AI 术语库能力栈）、`POST /api/ai/test`（用表单当前值做一次最小请求测连接，不落盘）、`POST /api/ai/chat`（`messages` + 可选 `context` / `engine` / `images`（多模态图片 data URL 数组，最多 4 张）；默认 NDJSON 流式（上传图片时先发 `vision_start / vision_end`），`stream:false` 返回同步 JSON，结果附带 `plan / intent / engine / workflow / rag / review / quality / multimodal`）、`GET /api/ai/prompts`（提示词模板列表 / 分类 / 统计，`q` 与 `category` 过滤）、`POST /api/ai/prompts/preview`（`id` + `variables` 渲染预览与 Token 估算）、`GET /api/ai/glossary`（`q` 搜索、`category` 过滤、`term` 取单个术语详情）、`POST /api/ai/langchain/rag`（`question` + 可选 `context`，走 LangChain LCEL 检索问答链）、`GET /api/model/performance`（模型回测表现摘要：`file` / `halfLife` / `ridge` / `maxTests` 可选参数，与 `get_model_performance` 工具共用缓存）、`GET/POST /api/model/card`（模型卡：结构 / 超参 / 参数标准误 / 最不确定攻防队 / 已启用叠加层 / 评测摘要）、`GET/POST /api/model/benchmark`（统计评测：默认自动最早起点 + 150 场）、`GET/POST /api/model/drift`（漂移监控）、`GET/POST /api/model/registry`（模型版本注册中心）、`POST /api/model/registry/champion` 与 `POST /api/model/registry/delete`（切换 Champion / 删除版本）；`POST /api/analyze` 额外返回 `uncertainty`（Laplace 参数标准误 + 蒙特卡洛 90% 预测区间）
 
 **注意**：LLM 输出只是对本地模型与数据的文字解读，可能出错或遗漏，不构成投注建议，也不会绕过本地模型编造概率。需要自备大模型 API Key 或本地 Ollama；本地模型计算、知识库与数据仍全部在本机，只有发给大模型的对话文本、知识库片段与工具结果摘要会离开本机。
 
@@ -194,9 +210,9 @@ python -m pip install -r requirements.txt
 
 顶部「知识库」标签页管理本地 Markdown 知识库并测试检索效果。知识库文件放在项目 `知识库/` 目录，首次启动 / 首次检索自动建立索引（缓存到 `数据/RAG索引.json`，已 gitignore），检测到文件变动自动重建。
 
-- **种子文档**：内置 6 篇（模型与概率口径、联赛强度与跨联赛修正、市场专家与 AI 融合层、赛前情报与数据操作、AI 编排与 RAG 知识库、常见问题 FAQ），另有 `README.md` 作为只读系统文档（本文件）参与检索
-- **切块与检索**：Markdown 按 `#` / `##` / `###` 标题层级分节切块（约 680 字目标、1100 字上限、段间 90 字重叠），中文按双字 bigram + 英文 / 数字分词；BM25（k1=1.5, b=0.75）+ 标题 / 小节加权 + 短语命中加成 + 领域同义词扩展（胜平负 / 赔率 / 返还率 / 让球 / 联赛强度 / 赛前情报等），纯标准库实现，无向量数据库依赖
-- **页面功能**：左侧可搜索知识库（显示命中标题、小节、得分与片段），点文档在右侧查看 / 编辑；支持新建文档、保存（自动重建索引）、删除（移入 `数据/回收站/知识库-时间-文件名`，可找回）与「重建索引」；顶部显示索引文档数 / 块数、构建时间、LangGraph / AutoGen 依赖状态
+- **种子文档**：内置 8 篇（模型与概率口径、联赛强度与跨联赛修正、市场专家与 AI 融合层、赛前情报与数据操作、AI 编排与 RAG 知识库、常见问题 FAQ、模型评测与运维、AI 名词解释与术语表），另有 `README.md` 作为只读系统文档（本文件）参与检索
+- **切块与检索**：Markdown 按 `#` / `##` / `###` 标题层级分节切块（约 680 字目标、1100 字上限、段间 90 字重叠），中文按双字 bigram + 英文 / 数字分词（含问句停用词过滤）；BM25F 风格检索（索引版本 2）：倒排索引候选召回 + BM25 基础分 + 标题 / 小节字段加权 + 查询覆盖率 + 整句与 2~4 字短语命中加分 + 领域同义词扩展（胜平负 / 赔率 / 返还率 / 让球 / 联赛强度 / 赛前情报等），纯标准库实现，无向量数据库依赖
+- **页面功能**：左侧可搜索知识库（显示命中标题、小节、得分与片段），点文档在右侧查看 / 编辑；支持新建文档、保存（自动重建索引）、删除（移入 `数据/回收站/知识库-时间-文件名`，可找回）与「重建索引」；顶部显示索引文档数 / 块数、构建时间、LangGraph / AutoGen / LangChain / 多模态 / 提示词模板 / AI 术语库状态
 - **文件方式维护**：直接用编辑器往 `知识库/` 放 `.md` 文件即可，回到页面点「重建索引」（或等自动增量检测）；只读文档 README.md 不可在页面修改
 - **接口**：`GET /api/kb/status`、`GET /api/kb/docs`、`GET /api/kb/doc?id=`、`GET /api/kb/search?q=&k=`、`POST /api/kb/add`（`title` / `content` / 可选 `id` 更新已有文档）、`POST /api/kb/delete`、`POST /api/kb/rebuild`
 - **命令行**：`python knowledge_base.py status`、`python knowledge_base.py rebuild`、`python knowledge_base.py search "公平赔率"`；可用环境变量 `FOOTDAD_KB_DIR` / `FOOTDAD_RAG_INDEX` 指定文档目录与索引文件（测试用）
@@ -239,7 +255,7 @@ python -m pip install -r requirements.txt
 
 ## 单元测试
 
-项目附带纯标准库 `unittest` 测试（不联网、不需要大模型 Key；AutoGen 审校用本地 mock HTTP 服务验证）：
+项目附带纯标准库 `unittest` 测试（不联网、不需要大模型 Key；AutoGen 审校与视觉转述用本地 mock HTTP 服务验证；覆盖模型不确定性、统计评测 / 漂移 / 注册中心、Agent 工具与意图、提示词模板、LangChain 桥接、多模态、AI 术语库、Web API mock）：
 
 ```
 python -X utf8 -m unittest discover -s tests -v
@@ -418,7 +434,50 @@ python football_model.py --backtest --start 2026-01-01
 - **比分与衍生玩法**：精确比分 Top1 / Top3 命中率、双方均进球（BTTS）命中率、让球方向命中率（按模型推荐整数线判让胜/让平/让负）。注意比分 Top1 要对照「永远猜 1-1」的参照线——比分分布很散，经常出现「模型 Top1 命中率 ≈ 1-1 出现率」的情况，Top3 命中率才能看出比分矩阵的真实信息量
 - **市场专家 / AI 融合层**：回测会自动应用当前已启用的市场专家与 AI 融合层（与实盘同口径）。注意这**不是严格样本外**：回测逐场只用该场之前的数据重训底层模型，但专家 / AI 叠加层使用的是当前已训练好的固定参数（训练样本覆盖回测所在时间区间）；起始日期越早、包含的叠加层训练段越多，结论越偏乐观。回测页底部会如实标出当前启用的叠加层并给出这一说明
 
-回测场上百场后这张表才有意义，几十场纯属噪声。
+回测场上百场后这张表才有意义，几十场纯属噪声。需要统计置信区间、显著性检验、概率校准与漂移监控时，用「模型评测」标签页的评测中心（见下节）。
+
+## 模型评测与治理（可量化的模型可靠性）
+
+「模型回测」标签页已升级为**模型评测中心**，把「跑一下回测看看命中率」升级为可度量、可解释、可治理的评测体系：模型卡、统计评测（Bootstrap 置信区间 + Diebold-Mariano 显著性检验 + ECE 校准 + 月度稳定性）、漂移监控与模型版本注册中心，同时保留逐场明细回测。
+
+- **默认评测口径**：评测起点自动取满足「每队至少约 8 场训练样本」的最早可行日期，默认留出最近 150 场时间前向样本（`maxTests=150`，20~150 可调，`start` 可手动覆盖），比默认 25% / 50 场窗口更长、统计功效更足；结果缓存 10 分钟，缓存键含数据文件 mtime、半衰期、岭正则、评测起点与模型版本
+- **统计显著性与置信区间**（`model_ops.py`）：Bootstrap 配对重采样（240 次固定种子）给出对数损失 / 命中率 / Brier 的 95% 置信区间；Diebold-Mariano 检验（Newey-West 方差，滞后 `round(n^(1/3))`）比较模型与固定基准 45/25/30 的逐场对数损失差，`p<0.05` 且 `n≥10` 判显著（`better` = model / baseline / tie）
+- **概率校准**：ECE（10 桶，按 1X2 最大概率）+ 可靠度表（主胜 / 平局 / 客胜 / 大 2.5 / BTTS 的预测均值 vs 实际频率）+ 分桶明细，直接看出模型是否过度自信
+- **稳定性**：按自然月拆分命中率 / 对数损失 / Brier，给出区间与标准差
+- **参数不确定性与预测区间**（`football_model.py`）：拟合后计算 Laplace 对角 Fisher 信息矩阵给出参数标准误 `param_se`（`mu` / `home_adv` / 各队攻防），分析接口用蒙特卡洛（160 样本、固定种子）把参数标准误传播到 λ 与各玩法概率，返回 90% 预测区间（主胜 / 平局 / 客胜 / λ 总进球 / 大 2.5 / BTTS 的 `low / p10 / p50 / p90 / high`）；分析页胜平负表下方以「90% 预测区间」条展示。区间只反映参数估计误差，不包含单场偶然性
+- **模型卡**（`/api/model/card`）：数据结构（场次 / 球队 / 参考日 / 拟合时间 / 对数似然）、超参、参数标准误、最不确定的攻防队 Top5、已启用叠加层与评测摘要
+- **漂移监控**（`/api/model/drift`）：数据时效（>14 / >30 天）、样本量（<100 场）、分布偏移（最近 30% vs 全量：场均进球 / 主胜率 / 平局率，n≥40 才判定）、性能漂移（最新月 LogLoss vs 此前加权均值）、校准偏差（最大 |预测−实际|）；输出 `ok / warn / critical` 与告警清单，只提示复核，不改模型
+- **模型版本注册中心**（`/api/model/registry`）：登记当前模型快照（标签 / 版本 / 超参 / 指标 / 显著性 / 数据指纹 / 创建时间），支持设 Champion 与删除（首个版本自动 Champion，上限 50 个），存 `数据/模型注册表.json`（已 gitignore）
+
+**当前数据库评测快照（2026-12-23，`数据/球队数据库.csv`）**：1071 场 / 150 队 / 2026-08-07 ~ 2026-12-20，数据指纹 `96d6d0c3e3741986`，距最近一场 3 天。时间前向留出 150 场（2026-10-24 ~ 2026-12-20）：
+
+| 指标 | 模型 | 固定基准 45/25/30 | 说明 |
+| --- | --- | --- | --- |
+| 1X2 对数损失 | 0.9868（95% CI 0.9207 ~ 1.0642） | 1.0693 | 改善 7.71%，Bootstrap 均值 0.9851 |
+| 1X2 命中率 | 50.0%（95% CI 40.0% ~ 58.0%） | — | 150 场 |
+| 1X2 Brier | 0.5883（95% CI 0.5403 ~ 0.6413） | — | — |
+| ECE | 0.0551 | — | 10 桶，校准整体良好 |
+| 总进球 命中率 / 对数损失 | 64.0% / 0.6418（CI 0.5890 ~ 0.6913） | — | — |
+| BTTS / 让球 / 比分 Top1 / Top3 | 58.7% / 53.3% / 7.3% / 22.7% | — | — |
+
+- **显著性**：Diebold-Mariano 统计量 -2.7359，p = 0.0062（`better = model`），在 5% 水平显著优于固定基准
+- **月度稳定性**：覆盖 3 个月（2026-10 / 11 / 12），1X2 对数损失 0.9484 ~ 1.0685（标准差 0.0492，2026-12 最新月 1.0006），命中率 43.4% ~ 56.9%
+- **漂移监控**：状态「健康」，0 告警；最近 30%（321 场）场均进球 3.215 vs 全量 3.103（+0.112），主胜率偏移 -0.0039，平局率偏移 +0.0354，性能漂移最新月 +0.0213（阈值 warn 0.15 / critical 0.30）
+- **参数不确定性**：`mu` SE 0.0204、`home_adv` SE 0.0276、联赛平均进攻 / 防守 SE 约 0.21；最不确定进攻队（布拉迪斯拉发斯洛万 0.289 等）与防守队（阿尔克马尔 0.273 等）在模型卡列出
+
+以上数字均可通过页面「模型评测」页或接口一键复算。
+
+**简历要点（可直接引用，均可在本仓库复现）：**
+
+- 独立设计并实现加权 MAP Dixon-Coles 足球预测模型（坐标牛顿法 + 岭正则 + 时间衰减 + 低分修正 + 平局校准 + 跨联赛强度修正），纯 Python 零第三方依赖
+- 为模型补齐不确定性量化：基于 Laplace 对角 Fisher 信息矩阵的参数标准误 + 蒙特卡洛（160 样本）概率传播，输出 90% 预测区间
+- 搭建模型评测与治理体系（`model_ops.py`）：时间前向 150 场留出评测，1X2 对数损失 0.9868（较固定基准 1.0693 改善 7.71%，Diebold-Mariano p=0.0062 显著），Bootstrap 95% 置信区间、ECE 0.0551、月度稳定性与参数漂移监控
+- 设计模型版本注册中心（Champion 切换 / 版本快照 / 数据指纹）与多维度漂移告警（数据时效 / 分布偏移 / 性能漂移 / 校准偏差）
+- 将 LLM Agent 升级为 13 类意图规划（+ 通用问答兜底，共 14 个意图）+ 15 个本地工具的编排工作流（意图规划 → LangChain Runnable RAG 检索 → 并行 function calling → AutoGen 审校 → 质量自检），支撑提示词模板工程、多模态图片理解与 57 术语的 AI 名词解释
+- 搭建提示词模板工程（`prompt_templates.py`）：10 个模板 / 5 分类、`{变量}` 安全渲染与 Token 估算，统一 Agent、RAG、AutoGen 审校、多模态转述与术语解释的口径与版本管理
+- 用 LangChain 桥接本地 RAG（`langchain_bridge.py`）：`BaseRetriever` 适配 BM25F 知识库、`RunnableLambda` 包装上下文检索、`ChatPromptTemplate | RunnableLambda | StrOutputParser` 组合 LCEL 检索问答链，依赖缺失自动降级
+- 实现多模态图片理解链路：data URL 校验（魔数 / 大小 / 数量）+ Pillow 压缩 + 视觉模型按模板转述 + 上下文注入，与 Agent 流式事件协议打通
+- 构建 57 术语 / 8 分类的离线 AI 术语库（`ai_glossary.py`），同时作为 RAG 语料、Agent 第 15 个工具 `explain_ai_term` 与页面「AI 能力栈」的数据源
 
 ## 模型原理
 
@@ -464,6 +523,7 @@ python football_model.py --backtest --start 2026-01-01
 - 杯赛双回合、保级生死战这种动机差异极大的场景，模型本身仍按常规实力估计（实证细节见「模型原理」第三层补充 3）；系统会识别场景并在分析页「数据总结」给出提示，但不会自动改 λ——杯赛提示基于对阵表带入的赛事名（如国王杯 / 英联杯）、跨联赛对阵或最近一次交手来自杯赛；保级提示按本赛季积分榜（最近一个赛季，与「联赛排名」页的全量累计口径不同）判断是否处于降级区（最后 3 名，小联赛最后 2 名）。需要折算异动时，在左侧「赛前修正」勾「杯赛首回合 / 次回合落后搏命 / 次回合领先守成 / 保级生死战」预设，或点保级提示旁的一键按钮
 - 赛季中期大换血后，历史数据的权重衰减（120 天半衰期，全队统一）跟不上，模型不自动识别换帅 / 转会（数据里没有这些字段，用近 5 场对比此前的攻防突变做代理也不稳定，实证见「模型原理」第三层补充 4）；系统会在分析页「数据总结」和「近期状态」卡给出换血信号提示（近 5 场对比此前战绩，z≥2 且场均差 ≥0.5 球），并附一键按钮把半衰期调到 60 天重算。想继续手动压时用 `--half-life 60`（或左侧滑块）调短半衰期、`--adj` / 赛前修正折算单场，可随时调回
 - 「AI 助手」的大模型解读依赖外部模型服务（或本机 Ollama），只读取本地工具返回的真实结果和知识库方法论做文字总结，可能有理解偏差或遗漏；它不改变任何模型概率，也不承诺稳赢，所有预测仍以本地模型的计算结果为准
+- 分析页的 90% 预测区间（`uncertainty`）只传播参数估计误差（Laplace 对角 Fisher 近似 + 蒙特卡洛），不包含单场偶然性、伤停与临场变化；区间宽度反映的是「历史数据对参数约束有多强」，不是比赛结果的概率保证
 
 **怎么用得靠谱：**
 

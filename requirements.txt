@@ -1,13 +1,22 @@
 # 核心功能（Dixon-Coles 模型 / 网页服务 / 知识库 BM25 检索 / 大模型工具循环 / 爬虫）
 # 仅依赖 Python 3.9+ 标准库，无需安装任何第三方包即可运行。
 #
-# 以下是「AI 编排层」的可选依赖：LangGraph 工作流 + AutoGen 审校智能体。
-# 未安装时系统自动回退到标准库顺序流程（RAG 知识库与 Agent 工具循环仍然可用）；
-# 也可只装其中一部分，在页面「模型配置 → 编排引擎」里选择可用模式。
+# 以下是「AI 编排层」的可选依赖：LangGraph 工作流 + AutoGen 审校智能体 + LangChain 桥接。
+# 未安装时系统自动回退到标准库顺序流程与普通函数（RAG 知识库、Agent 工具循环、
+# 提示词模板、多模态校验与 AI 术语库仍然可用）；也可只装其中一部分，
+# 在页面「模型配置 → 编排引擎」里选择可用模式，能力栈会自动显示各组件状态。
 #
 # 安装：python -m pip install -r requirements.txt
 langgraph>=1.0
 autogen-agentchat>=0.7
 autogen-ext[openai]>=0.7
-openai>=1.0
-tiktoken>=0.7
+# autogen-ext 0.7 的 OpenAI 客户端要求 openai>=1.66.5（旧版 1.0.0 缺少所需类型，
+# 会导致 AutoGen 审校 import 失败并自动回退）；tiktoken 同步要求 >=0.8.0
+openai>=1.66.5
+tiktoken>=0.8.0
+# LangChain 桥接：FootballKBRetriever(BaseRetriever) / RunnableLambda / LCEL rag_qa 链
+# （未安装时自动降级为纯标准库检索，不影响主流程）
+langchain-core>=1.0
+# 多模态图片压缩（可选）：最长边 >1280 或体积过大时缩放转 JPEG；
+# 未安装时跳过压缩，仍可调用视觉模型转述图片
+Pillow>=9.0

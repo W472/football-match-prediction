@@ -7,6 +7,7 @@
 
 Agent 循环（function calling）：
   LLM 思考 → 返回 tool_calls → 本地执行工具 → 结果回填 → 再思考 … → 最终回答
+同一步返回的多个 tool_calls 会去重后并行执行（最多 4 并发），独立查询无需串行等待。
 兼容 DeepSeek / 通义千问（DashScope 兼容模式）/ OpenAI / Kimi / 本地 Ollama 等。
 
 配置：
@@ -22,10 +23,13 @@ import os
 import socket
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 import urllib.error
 import urllib.request
 from datetime import datetime
 from urllib.parse import urlparse
+
+import prompt_templates
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.path.join(BASE_DIR, "数据")
@@ -49,15 +53,10 @@ PRESETS = [
 ]
 _PRESET_MAP = {p["id"]: p for p in PRESETS}
 
-DEFAULT_SYSTEM_PROMPT = """你是「足球分析终端」里的中文足球数据分析助手，背后有一套本地 Dixon-Coles 双泊松比分模型、市场专家校准层、ESPN 赛前情报与本地 RAG 知识库。
+PROMPT_VERSION = "agent-v4"
 
-工作原则：
-1. 必须先调用工具获取真实数据再下结论，不要凭空编造球队、比分、赔率或统计数字；用户说的队名不确定时，先用 search_teams 查准确队名。
-2. 涉及某场对阵的预测 / 概率 / 公平赔率 / 竞彩玩法，调用 analyze_match；涉及单队实力与战绩，调用 get_team；两队横比调用 compare_teams；涉及伤停、预计 / 官方首发、球场、裁判、比赛内红牌点球事件，才调用 get_match_intel（可能需要 2~30 秒，有缓存时很快）。
-3. 概率、公平赔率（= 1 ÷ 概率，不含抽水）、返还率、赛前修正、联赛强度修正、可信度等概念要按工具返回口径解释；赛前概率不包含红牌、点球等比赛内事件。
-4. 用户问到模型原理、概念口径、联赛强度、市场专家 / AI 融合层或系统使用说明时，优先参考系统注入的知识库资料，必要时调用 search_knowledge_base，并在相关结论后用 [来源: 文档标题] 标注引用。
-5. 用户问到工具里没有的信息（例如天气、转会传闻、教练消息），直接说明系统没有这类数据，不要编造。
-6. 回答用中文 Markdown（小标题、列表、必要时表格），简洁、有结论也有依据；可以给出参考倾向，但必须提示足球是概率事件、没有稳赢，不做收益承诺。"""
+# 系统提示词由 prompt_templates.py 集中管理（模板 agent_system，版本 v4）
+DEFAULT_SYSTEM_PROMPT = prompt_templates.render("agent_system")
 
 ENGINE_OPTIONS = [
     {"id": "auto", "label": "自动（优先 LangGraph，缺依赖回退内置）"},
@@ -79,6 +78,8 @@ DEFAULT_CONFIG = {
     "system_prompt": "",
     "engine": "auto",
     "rag_enabled": True,
+    "vision_model": "",
+    "vision_enabled": True,
 }
 
 MAX_TOOL_RESULT_CHARS = 14000
@@ -184,6 +185,10 @@ def load_config():
                     cfg["engine"] = eng
                 if raw.get("rag_enabled") is not None:
                     cfg["rag_enabled"] = _parse_bool(raw.get("rag_enabled"), True)
+                if raw.get("vision_model") is not None:
+                    cfg["vision_model"] = str(raw.get("vision_model") or "").strip()[:120]
+                if raw.get("vision_enabled") is not None:
+                    cfg["vision_enabled"] = _parse_bool(raw.get("vision_enabled"), True)
         except (OSError, ValueError):
             pass
     env = _env_overrides()
@@ -211,6 +216,9 @@ def public_config():
         "system_prompt": cfg["system_prompt"],
         "engine": cfg.get("engine", "auto"),
         "rag_enabled": bool(cfg.get("rag_enabled", True)),
+        "vision_model": cfg.get("vision_model", ""),
+        "vision_enabled": bool(cfg.get("vision_enabled", True)),
+        "effective_vision_model": cfg.get("vision_model") or cfg.get("model", ""),
         "engine_options": [dict(x) for x in ENGINE_OPTIONS],
         "has_key": bool(key),
         "key_hint": _mask_key(key),
@@ -221,6 +229,8 @@ def public_config():
         "local_ok": local,
         "presets": [dict(p) for p in PRESETS],
         "default_system_prompt": DEFAULT_SYSTEM_PROMPT,
+        "prompt_version": PROMPT_VERSION,
+        "prompt_templates": prompt_templates.stats(),
         "config_file": "数据/大模型配置.json",
         "env_keys": ["FOOTDAD_LLM_BASE_URL", "FOOTDAD_LLM_API_KEY", "FOOTDAD_LLM_MODEL"],
     }
@@ -282,6 +292,11 @@ def save_config(req):
                                else (cur.get("engine") or "auto")),
         "rag_enabled": _parse_bool(req.get("rag_enabled"),
                                    bool(cur.get("rag_enabled", True))),
+        "vision_model": str(req.get("vision_model")
+                             if req.get("vision_model") is not None
+                             else (cur.get("vision_model") or "")).strip()[:120],
+        "vision_enabled": _parse_bool(req.get("vision_enabled"),
+                                      bool(cur.get("vision_enabled", True))),
     }
     with _LOCK:
         os.makedirs(DATA_DIR, exist_ok=True)
@@ -512,6 +527,25 @@ def _clean_messages(user_messages):
     return out
 
 
+def _plan_prompt(plan):
+    """把编排层的意图 / 分析计划格式化为系统提示词里的一段引导文本。"""
+    if not isinstance(plan, dict):
+        return ""
+    label = str(plan.get("label") or plan.get("intent") or "").strip()
+    steps = [str(x).strip() for x in (plan.get("steps") or []) if str(x).strip()][:6]
+    tools = [str(x).strip() for x in (plan.get("tools") or []) if str(x).strip()]
+    if not label and not steps and not tools:
+        return ""
+    lines = []
+    if label:
+        lines.append("意图：" + label)
+    if tools:
+        lines.append("建议工具：" + "、".join(tools))
+    for i, s in enumerate(steps, 1):
+        lines.append("%d. %s" % (i, s))
+    return prompt_templates.render("plan_hint", {"lines": "\n".join(lines)})
+
+
 def _sys_prompt(cfg, context, extra_system=None):
     base = (cfg.get("system_prompt") or "").strip() or DEFAULT_SYSTEM_PROMPT
     now = datetime.now()
@@ -529,6 +563,9 @@ def _sys_prompt(cfg, context, extra_system=None):
                 bits.append("%s：%s" % (label, str(v)[:80]))
     if bits:
         extras.append("用户界面上下文（仅供参考，实际数据以工具返回为准）：" + "；".join(bits))
+    plan_txt = _plan_prompt(cfg.get("_plan"))
+    if plan_txt:
+        extras.append(plan_txt)
     if str(extra_system or "").strip():
         extras.append("【补充资料 / 工作流要求】\n" + str(extra_system).strip())
     return base + "\n" + "\n".join(extras)
@@ -544,6 +581,9 @@ def run_agent(user_messages, tool_specs, registry, on_event=None,
       {"type":"tool_end","step":1,"id":"...","name":"...","ok":true,"ms":123,"error":"","preview":"..."}
       {"type":"final","content":"...","steps":1,"trace":[...],"usage":{...},"model":"..."}
       出错由调用方捕获 LLMError 后自行发 {"type":"error","error":"..."}
+
+    同一步内的多个 tool_calls 去重后并行执行（线程池最多 4 并发），
+    tool_start 先全部广播，tool_end / trace 按模型返回顺序回填。
     """
     cfg = ensure_ready(config or load_config())
     history = _clean_messages(user_messages)
@@ -588,11 +628,10 @@ def run_agent(user_messages, tool_specs, registry, on_event=None,
         ]
         working.append(assistant)
 
-        for c in calls:
-            name = c["name"]
-            raw_args = c["arguments"] or "{}"
-            emit({"type": "tool_start", "step": step, "id": c["id"],
-                  "name": name, "arguments": raw_args[:500]})
+        def exec_call(call):
+            """执行单个工具调用（工作线程内运行，不触碰共享状态），返回 (ok, err, obj, ms)。"""
+            name = call["name"]
+            raw_args = call["arguments"] or "{}"
             t0 = time.time()
             ok = True
             err_msg = ""
@@ -621,6 +660,41 @@ def run_agent(user_messages, tool_specs, registry, on_event=None,
                         err_msg = str(e).strip()[:400] or e.__class__.__name__
                         result_obj = {"error": err_msg}
             ms = int(round((time.time() - t0) * 1000))
+            return ok, err_msg, result_obj, ms
+
+        # 同一步的多个 tool_calls 通常相互独立（例如同时查积分榜、球员榜、情报）：
+        # 先广播全部 tool_start，再去重并用线程池并行执行（最多 4 并发），
+        # trace / tool 消息仍按模型返回顺序回填，事件协议保持不变。
+        for c in calls:
+            emit({"type": "tool_start", "step": step, "id": c["id"],
+                  "name": c["name"], "arguments": (c["arguments"] or "{}")[:500]})
+        pending = []
+        seen_sig = set()
+        for c in calls:
+            sig = (c["name"], (c["arguments"] or "{}").strip())
+            if sig not in seen_sig:
+                seen_sig.add(sig)
+                pending.append((sig, c))
+        results = {}
+        if len(pending) == 1:
+            sig0, c0 = pending[0]
+            results[sig0] = exec_call(c0)
+        elif pending:
+            with ThreadPoolExecutor(max_workers=min(4, len(pending))) as pool:
+                futs = {sig: pool.submit(exec_call, c0) for sig, c0 in pending}
+                for sig, fut in futs.items():
+                    try:
+                        results[sig] = fut.result()
+                    except Exception as e:
+                        msg = str(e).strip()[:200] or e.__class__.__name__
+                        results[sig] = (False, msg, {"error": msg}, 0)
+
+        for c in calls:
+            name = c["name"]
+            raw_args = c["arguments"] or "{}"
+            sig = (name, raw_args.strip())
+            ok, err_msg, result_obj, ms = results.get(
+                sig, (False, "工具执行异常", {"error": "工具执行异常"}, 0))
             try:
                 serialized = json.dumps(result_obj, ensure_ascii=False, default=str)
             except Exception:

@@ -126,6 +126,42 @@ _TOOL_DEFS = [
      "查看系统数据概览：比分数据库规模与时间范围、数据集列表、对阵表场次、球员榜更新时间、"
      "市场专家/AI 融合层训练状态，以及系统提供哪些能力。",
      {"type": "object", "properties": {}}),
+    ("get_model_performance",
+     "查询本系统 Dixon-Coles 模型的历史滚动回测表现：样本场次与时间范围、胜平负 / 大小球 / 双方进球 / "
+     "让球 / 比分命中率、对数损失及相对基准的改进幅度、概率校准分桶，以及市场专家 / AI 融合层是否生效。"
+     "用户问模型准不准、回测成绩、预测效果、命中率或概率校准时调用（结果有缓存，首次可能需几秒）。",
+     {
+         "type": "object",
+         "properties": {
+             "max_tests": {"type": "integer",
+                           "description": "回测抽样场次数（默认 60，范围 20~150，越大越慢）"},
+         },
+     }),
+    ("get_model_benchmark",
+     "对模型做统计显著性评测：在时间前向回测样本上给出 1X2 / 大小球 / 比分命中率的 "
+     "95% Bootstrap 置信区间、Diebold-Mariano 检验（相对固定基准 [0.45,0.25,0.30] 的 p 值与显著性）、"
+     "ECE 校准误差、各玩法预测均值与实际频率的可靠度，以及按月拆分的稳定性。"
+     "用户问模型是否统计显著、置信区间、可信区间、误差范围、不确定性、可靠度、ECE、模型卡，"
+     "或需要「模型有多好」的定量证据时调用（结果有缓存，首次可能需数秒）。",
+     {
+         "type": "object",
+         "properties": {
+             "max_tests": {"type": "integer",
+                           "description": "回测抽样场次数（默认 150，范围 20~150，越大越慢）"},
+         },
+     }),
+    ("get_model_drift",
+     "检查模型漂移与健康状态：数据时效（最近一场距今天数）、数据规模与内容指纹、"
+     "最近 30% 比赛与全量的场均进球/主胜率偏移、评测样本最新月份对数损失相对历史均值的漂移、"
+     "概率校准偏差，并给出告警列表（warn / critical）与总体状态。"
+     "用户问模型是否退化、漂移、数据分布变化、模型健康检查或需要复核模型时调用。",
+     {
+         "type": "object",
+         "properties": {
+             "max_tests": {"type": "integer",
+                           "description": "评测抽样场次数（默认 150，范围 20~150，越大越慢）"},
+         },
+     }),
     ("search_knowledge_base",
      "检索本地足球知识库（RAG）：模型原理、概率/公平赔率/抽水口径、联赛强度与跨联赛修正、"
      "市场专家与 AI 融合层、赛前情报与数据操作说明、系统使用说明与常见问题。"
@@ -137,6 +173,23 @@ _TOOL_DEFS = [
           "top_k": {"type": "integer", "description": "返回片段数（默认 4，1~8）"},
       },
       "required": ["query"]}),
+    ("explain_ai_term",
+     "解释 AI / 大模型 / RAG / Agent / LangChain / 多模态 / 微调 / 评测等术语：返回中文名、英文名、"
+     "分类、简明定义、详细说明、在本系统中的应用与相关术语。用户问「什么是 RAG / 提示词 / LangChain / "
+     "函数调用 / Embedding / LCEL / 多模态」等 AI 概念或名词解释时优先调用；"
+     "不传 term 时可按 query / category 搜索术语库。",
+     {
+         "type": "object",
+         "properties": {
+             "term": {"type": "string",
+                      "description": "要解释的 AI 术语（如 RAG / 提示词 / LangChain / 多模态）；也支持「什么是多模态」这类问法"},
+             "query": {"type": "string", "description": "关键词搜索术语库（term 留空时使用）"},
+             "category": {"type": "string",
+                          "description": "分类过滤：prompt / llm / rag / agent / langchain / multimodal / tuning / ops"},
+             "limit": {"type": "integer", "description": "搜索返回条数（默认 8，1~30）"},
+         },
+         "required": [],
+     }),
 ]
 
 
@@ -668,6 +721,34 @@ def t_get_leagues(args):
     }
 
 
+def t_get_model_performance(args):
+    ws = _ws()
+    max_tests = int(_clamp(args.get("max_tests"), 60, 20, 150))
+    d = ws.model_performance({"dataFile": _datafile(ws), "maxTests": max_tests})
+    out = dict(d or {})
+    out.setdefault("note", "回测为时间前向滚动评估：每场只用该场之前的数据训练，对数损失越低越好。")
+    return out
+
+
+def t_get_model_benchmark(args):
+    ws = _ws()
+    max_tests = int(_clamp(args.get("max_tests"), 150, 20, 150))
+    d = ws.model_benchmark({"dataFile": _datafile(ws), "maxTests": max_tests})
+    out = dict(d or {})
+    out.setdefault("note", "统计评测基于时间前向滚动回测；ci95 为 Bootstrap 95% 置信区间，"
+                           "significance 为 Diebold-Mariano 检验（对比固定基准 [0.45,0.25,0.30]）。")
+    return out
+
+
+def t_get_model_drift(args):
+    ws = _ws()
+    max_tests = int(_clamp(args.get("max_tests"), 150, 20, 150))
+    d = ws.model_drift({"dataFile": _datafile(ws), "maxTests": max_tests})
+    out = dict(d or {})
+    out.setdefault("note", "漂移监控只提示复核，不会自动改动模型或数据；告警分 warn / critical 两级。")
+    return out
+
+
 def t_search_knowledge_base(args):
     import knowledge_base
     q = str(args.get("query") or "").strip()
@@ -691,6 +772,40 @@ def t_search_knowledge_base(args):
         "note": ("以上为本地知识库检索结果（用于概念/口径/用法说明）；实时比分、概率、"
                  "积分榜与伤停仍以 analyze_match / get_standings / get_match_intel 等工具为准。"
                  if out else "知识库里没有找到相关内容；可以换个关键词，或如实说明资料不足。"),
+    }
+
+
+def t_explain_ai_term(args):
+    import ai_glossary
+    term_q = str(args.get("term") or "").strip()
+    query = str(args.get("query") or "").strip()
+    if term_q:
+        out = ai_glossary.explain_term(term_q)
+        out["note"] = ("解释来自本地 AI 术语库（ai_glossary.py），格式由 prompt_templates 的 "
+                       "glossary_explain 模板渲染；如需延伸可继续用 explain_ai_term 查相关术语。")
+        return out
+    if not query and not str(args.get("category") or "").strip():
+        raise ValueError("缺少要解释的术语（term）或搜索关键词（query）")
+    category = str(args.get("category") or "").strip()
+    limit = int(_clamp(args.get("limit"), 8, 1, 30))
+    items = ai_glossary.search_terms(query, category=category, limit=limit)
+    if not items:
+        return {
+            "found": False, "query": query, "category": category,
+            "count": 0, "items": [],
+            "categories": ai_glossary.list_categories(),
+            "note": "术语库里没有匹配的术语；可以换个关键词，或直接传 term 指定术语名。",
+        }
+    return {
+        "found": True, "query": query, "category": category,
+        "count": len(items),
+        "items": [{
+            "id": it["id"], "term": it["term"], "en": it["en"],
+            "category": it["category"], "categoryLabel": it["categoryLabel"],
+            "aliases": it["aliases"], "definition": it["definition"],
+            "inSystem": it["inSystem"],
+        } for it in items],
+        "note": "以上为本地 AI 术语库搜索结果；需要完整说明时把 term 传给 explain_ai_term。",
     }
 
 
@@ -737,7 +852,8 @@ def t_get_data_overview(args):
         "tools": ["analyze_match", "get_team", "compare_teams", "get_match_intel",
                   "search_teams", "list_fixtures", "get_standings",
                   "get_player_stats", "get_leagues", "get_data_overview",
-                  "search_knowledge_base"],
+                  "get_model_performance", "get_model_benchmark", "get_model_drift",
+                  "search_knowledge_base", "explain_ai_term"],
         "knowledgeBase": kb_st,
         "note": "数据库是唯一比分仓库 数据/球队数据库.csv；对阵表是用户手动录入；"
                 "球员榜每日自动更新；AI 助手通过 function calling 调用上述工具取真实数据，"
@@ -756,8 +872,17 @@ _REGISTRY = {
     "get_player_stats": t_get_player_stats,
     "get_leagues": t_get_leagues,
     "get_data_overview": t_get_data_overview,
+    "get_model_performance": t_get_model_performance,
+    "get_model_benchmark": t_get_model_benchmark,
+    "get_model_drift": t_get_model_drift,
     "search_knowledge_base": t_search_knowledge_base,
+    "explain_ai_term": t_explain_ai_term,
 }
+
+
+def tool_names():
+    """按定义顺序返回全部工具名（供能力栈状态与测试使用）。"""
+    return [name for name, _, _ in _TOOL_DEFS]
 
 
 def build_tools():
